@@ -168,6 +168,59 @@ function suggestHan(yaku, form, dora) {
   return total + dora.omote + dora.ura + dora.aka;
 }
 
+// ---- 入力補助(画面用。状態を変えず、麻雀ルールも足さない。点数は calcScore/calcFu に任せる)
+const WIND_TILE = {"東": "E", "南": "S", "西": "W", "北": "N"};
+// 風牌の役が、和了者にとって 場風 / 自風 / 連風牌(両方) / どちらでもない のどれか
+function windKind(s, winner, name) {
+  const t = WIND_TILE[name]; if (!t) return null;
+  const r = t === s.round_wind, m = !!winner && t === seatWind(s, winner);
+  return r && m ? "double" : r ? "round" : m ? "seat" : "none";
+}
+// 役とドラから翻数を自動計算する。決められないとき(連風牌・役満の複合・成立しない役)は status を ok/yakuman 以外にして手動に任せる。
+//   w: {winner, win_form, yaku, dora}。門前/副露は win_form(open=副露、それ以外=門前)。裏ドラは立直和了のときだけ数える。
+function autoHan(s, w) {
+  const out = (status, x) => Object.assign({status, han: null, yakuman: 0, yaku_han: 0, dora_han: 0, note: ""}, x);
+  const form = w.win_form;
+  if (!w.winner || !form) return out("none", {note: "和了者と和了形態を選ぶと翻数を自動計算します"});
+  const names = (w.yaku || []).slice();
+  if (form === "riichi" && !names.some((n) => RIICHI_YAKU.includes(n))) names.unshift("立直");
+  const ym = names.filter((n) => YAKU[n] && YAKU[n].yakuman);
+  if (ym.length === 1) return out("yakuman", {yakuman: 1, note: `${ym[0]}(役満)`});
+  if (ym.length > 1) return out("manual", {note: "役満が複数選ばれています。複合・ダブル役満の扱いは未決のため、翻数を手動で選んでください"});
+  if (!names.length) return out("none", {note: "役を選ぶと翻数を自動計算します(ドラだけでは和了できません)"});
+  let sum = 0;
+  for (const n of names) {
+    const i = YAKU[n];
+    if (!i) return out("manual", {note: `未知の役です: ${n}`});
+    if (i.wind) {
+      const k = windKind(s, w.winner, n);
+      if (k === "double") return out("manual", {note: `${n}は連風牌です。連風牌の翻数は未決のため、翻数を手動で選んでください`});
+      if (k === "none") return out("manual", {note: `${n}は場風でも自風でもないため役になりません`});
+      sum += 1; continue;
+    }
+    const h = form === "open" ? i.open : i.closed;
+    if (h === null) return out("manual", {note: `${n}は副露では成立しません`});
+    sum += h;
+  }
+  const d = w.dora || {}, dora = (d.omote || 0) + (form === "riichi" ? (d.ura || 0) : 0) + (d.aka || 0);
+  return out("ok", {han: sum + dora, yaku_han: sum, dora_han: dora});
+}
+// 符を決められる役(平和・七対子)だけ符を自動で返す。それ以外は null(利用者が30符・40符などを選ぶ)。
+//   平和は門前・両面・雀頭が役牌でない順子4つとして calcFu に計算させる(ロン30符・ツモ20符)。
+function autoFu(w) {
+  const names = w.yaku || [];
+  if (!w.win_type || !w.win_form || w.win_form === "open") return null;
+  const pinfu = names.includes("平和"), chiitoi = names.includes("七対子");
+  if (pinfu && chiitoi) return null;
+  if (chiitoi) { const r = calcFu({win: w.win_type, closed: true, chiitoi: true}); return {fu: r.fu, raw: r.raw, items: r.items, auto: "七対子", label: `七対子 ${r.fu}符`}; }
+  if (pinfu) {
+    const seq = () => ({kind: "seq", open: false, yao: false, completed: false});
+    const r = calcFu({win: w.win_type, closed: true, wait: "ryanmen", pair: "none", melds: [seq(), seq(), seq(), seq()]});
+    return {fu: r.fu, raw: r.raw, items: r.items, auto: "平和", label: `平和${w.win_type === "ron" ? "ロン" : "ツモ"} ${r.fu}符`};
+  }
+  return null;
+}
+
 function checkDora(d) {
   if (d === undefined || d === null) d = {};
   if (typeof d !== "object") fail("ドラの指定が不正です");
@@ -306,6 +359,12 @@ function applyEvent(s, ev) {
     if (s.riichi.includes(p)) fail(`${p}はこの局で立直済みです(誤操作は「取り消し」)`);
     if (s.points[p] < RIICHI_STICK) fail(`${p}の持ち点が${RIICHI_STICK}点未満のため立直できません(扱いは未決)`);
     s.riichi.push(p); s.points[p] -= RIICHI_STICK;
+  } else if (t === "riichi_cancel") {        // 立直の誤タップの取り消し(この局の立直だけ。棒を戻す)
+    requireOpen(s);
+    const p = ev.player;
+    if (!s.players.includes(p)) fail("立直者が不正です");
+    if (!s.riichi.includes(p)) fail(`${p}はこの局で立直していません`);
+    s.riichi.splice(s.riichi.indexOf(p), 1); s.points[p] += RIICHI_STICK;
   } else if (t === "win") {
     requireOpen(s);
     const {win, warnings} = normalizeWin(s, ev), {mv, r} = winMoves(s, win);
@@ -454,6 +513,6 @@ function extData(s, meta) {
 }
 
 root.Engine = {GameError, START_POINTS, RIICHI_STICK, WINDS, WIND_KANJI, LEAGUES, FORMATS, WIN_FORMS, YAKU, YAKU_ROWS, VALID_FU, WAIT_LABELS, PAIR_LABELS,
-  calcScore, calcFu, startEvent, replay, applyEvent, previewWin, publicState, suggestHan, verification, generateMemo, memoWarnings, extData, handLabel};
+  calcScore, calcFu, autoHan, autoFu, windKind, startEvent, replay, applyEvent, previewWin, publicState, suggestHan, verification, generateMemo, memoWarnings, extData, handLabel};
 if (typeof module !== "undefined" && module.exports) module.exports = root.Engine;
 })(typeof self !== "undefined" ? self : globalThis);
