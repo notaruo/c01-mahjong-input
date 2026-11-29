@@ -1,0 +1,408 @@
+"use strict";
+// 対局入力PWA(オフライン)。状態の正は「操作の列」で、端末の localStorage に保存する。通信は一切しない。
+// 5003の開発用プロトタイプ(サーバー保存)とは別物で、保存キーも別(c01pwa:)。
+const E = Engine;
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const fmt = (n) => (n < 0 ? "−" : "") + Math.abs(n).toLocaleString("ja-JP");
+const sg = (n) => (n > 0 ? "+" : n < 0 ? "−" : "±") + Math.abs(n).toLocaleString("ja-JP");
+const rid = () => (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2) + Date.now().toString(36)).replace(/[^A-Za-z0-9_-]/g, "");
+
+const hexId = () => { const a = new Uint8Array(6); (crypto.getRandomValues ? crypto.getRandomValues(a) : a.forEach((_, i) => { a[i] = Math.floor(Math.random() * 256); })); return [...a].map((b) => b.toString(16).padStart(2, "0")).join(""); };
+// 通常戦の4人の名前は、公開するプログラムには入れず、利用者がこの端末で設定する(端末内に保存)
+const FAMILY_KEY = "c01pwa:v1:family";
+const NAME_RE = /^[^\s\d、,・]{1,6}$/;
+// 交流戦の候補(登録済み参加者)。将来はC01の参加者マスタから取り込む。いまは端末内の一覧(追加・削除できる)
+const GUESTS_KEY = "c01pwa:v1:guests";
+const PREFIX = "c01pwa:v1:game:";
+
+// ---------------------------------------------------------------- 端末内保存(localStorage。書いたあと読み戻して確認する)
+const LS = {
+  get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); return localStorage.getItem(k) === v; } catch (e) { return false; } },
+  del(k) { try { localStorage.removeItem(k); } catch (e) {} },
+  keys() { const o = []; try { for (let i = 0; i < localStorage.length; i++) o.push(localStorage.key(i)); } catch (e) {} return o; },
+};
+const Store = {
+  load(id) { const t = LS.get(PREFIX + id); if (!t) return null; try { return JSON.parse(t); } catch (e) { return null; } },
+  save(doc) { doc.updated_at = new Date().toISOString(); return LS.set(PREFIX + doc.id, JSON.stringify(doc)); },
+  list() {
+    const out = [];
+    for (const k of LS.keys()) if (k.startsWith(PREFIX)) {
+      const d = this.load(k.slice(PREFIX.length)); if (!d) continue;
+      try { const s = E.replay(d.events); out.push({id: d.id, updated_at: d.updated_at, label: E.handLabel(s), finished: s.finished, players: s.players,
+        league_label: E.LEAGUES[s.league_type], format_label: E.FORMATS[s.format], start_op: d.start_op, date: s.date, section: s.section}); }
+      catch (e) { out.push({id: d.id, updated_at: d.updated_at, broken: true, players: [], label: "(読み込めません)"}); }
+    }
+    return out.sort((a, b) => (b.updated_at || "").localeCompare(a.updated_at || ""));
+  },
+};
+
+let doc = null, state = null, screen = "home", err = "", sheet = null, home = [];
+let saveFailed = false, persisted = null, swStatus = "確認中";
+let startForm = null, setForm = null, setFrom = "home";
+
+function banner() {
+  const b = $("#banner");
+  if (saveFailed) { b.hidden = false; b.textContent = "端末への保存に失敗しています。この画面を閉じる前に「メモ」→「バックアップをコピー」で記録を退避してください。"; }
+  else b.hidden = true;
+}
+function toast(msg, ms = 2200) { const t = $("#toast"); t.textContent = msg; t.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => { t.hidden = true; }, ms); }
+function persist() { saveFailed = !Store.save(doc); banner(); return !saveFailed; }
+
+function setDoc(d) {
+  doc = d; state = E.publicState(E.replay(d.events)); LS.set("c01pwa:v1:last", d.id);
+}
+// 操作を1つ適用して保存する(検証→保存。不正な操作は保存しない。保存に失敗したら画面の状態を元に戻して通知する)
+function commit(event) {
+  const prev = JSON.stringify(doc);
+  try {
+    const events = doc.events.concat([event]);
+    const st = E.replay(events);            // 検証
+    doc.events = events; doc.rev++;
+    if (!persist()) { doc = JSON.parse(prev); toast("保存に失敗したため操作を取り消しました", 4000); return false; }
+    state = E.publicState(st); err = ""; sheet = null; return true;
+  } catch (e) { if (!(e instanceof E.GameError)) throw e; doc = JSON.parse(prev); err = e.message; if (sheet) sheet.err = e.message; return false; }
+}
+function undo() {
+  if (doc.events.length <= 1) return;
+  const prev = JSON.stringify(doc), removed = doc.events[doc.events.length - 1];
+  doc.events = doc.events.slice(0, -1); doc.undo_log.push({event: removed, at: new Date().toISOString()}); doc.rev++;
+  if (!persist()) { doc = JSON.parse(prev); toast("保存に失敗したため取り消せませんでした", 4000); return; }
+  state = E.publicState(E.replay(doc.events));
+  toast(`取り消しました(${describe(removed)})`);
+}
+function describe(e) {
+  return ({riichi: `${e.player}の立直`, win: `${e.winner}の${e.win_type === "ron" ? "ロン" : "ツモ"}`, draw: "流局", format: "東風戦への変更", check: "点数確認", finish: "対局終了"})[e.type] || "操作";
+}
+function newGame(form) {
+  const dup = Store.list().find((g) => g.start_op === form.op);        // 同じ開始操作(二重タップ・再送)では作らない
+  if (dup) { setDoc(Store.load(dup.id)); return true; }
+  const reg = family();
+  if (!reg) throw new E.GameError("先に通常戦の4人の名前を設定してください");
+  const ev = E.startEvent(form.league, form.format, form.players, {date: form.date, section: form.section, regulars: reg});
+  const d = {id: hexId(), start_op: form.op, rev: 1, created_at: new Date().toISOString(), events: [ev], undo_log: []};
+  if (!Store.save(d)) { saveFailed = true; banner(); throw new E.GameError("端末への保存に失敗しました(プライベートブラウズや容量・設定を確認してください)"); }
+  setDoc(d); return true;
+}
+
+// ---------------------------------------------------------------- 画面
+function render() {
+  $("#app").innerHTML = screen === "home" ? homeView() : screen === "start" ? startView() : screen === "settings" ? settingsView() : gameView();
+  const sh = $("#sheet"), bg = $("#sheet-bg");
+  if (sheet) { sh.innerHTML = sheetView(); sh.hidden = false; bg.hidden = false; } else { sh.hidden = true; bg.hidden = true; sh.innerHTML = ""; }
+  banner();
+}
+const errBox = (e) => (e ? `<div class="err" role="alert">${esc(e)}</div>` : "");
+const family = () => { try { const a = JSON.parse(LS.get(FAMILY_KEY) || "null");
+  return Array.isArray(a) && a.length === 4 && a.every((x) => typeof x === "string" && NAME_RE.test(x)) && new Set(a).size === 4 ? a : null; } catch (e) { return null; } };
+const guests = () => { try { return JSON.parse(LS.get(GUESTS_KEY) || "[]").filter((x) => typeof x === "string"); } catch (e) { return []; } };
+
+function homeView() {
+  const list = home.map((g) => `<button data-act="open" data-v="${g.id}" style="width:100%;text-align:left;margin-bottom:8px">
+    <b>${esc(g.league_label || "")}${g.format_label ? "・" + esc(g.format_label) : ""}</b> ${g.finished ? "(終了)" : esc(g.label)}${g.section ? ` 第${g.section}節` : ""}<br><span class="sub">${esc(g.date || "")} ${esc(g.players.join(" / "))}</span></button>`).join("");
+  return `<h1>対局入力</h1>${errBox(err)}
+    ${family() ? "" : '<div class="advice">はじめに、通常戦で使う4人の名前を設定してください。</div>'}
+    <button class="primary" data-act="to-start" style="width:100%;min-height:64px;font-size:18px">新しい対局を始める</button>
+    <h2>この端末に保存されている対局</h2>${list || '<p class="sub">まだありません</p>'}
+    <h2>通常戦の4人</h2><div class="row"><button data-act="to-settings">${family() ? esc(family().join(" / ")) + "(変更)" : "名前を設定する"}</button></div>
+    <h2>バックアップ</h2><div class="row"><button data-act="sheet-backup">全対局をコピー/復元</button></div>
+    <p class="status">保存先: この端末のブラウザ内(通信しません)。オフライン起動: ${esc(swStatus)}。${persisted === true ? "消去されにくい保存: 許可済み。" : persisted === false ? "消去されにくい保存: 未許可(ホーム画面に追加すると安定します)。" : ""}<br>
+    ブラウザのデータ消去・「履歴とWebサイトデータを消去」・長期間の未使用で記録が消えることがあります。対局が終わったら必ずメモをコピーしてください。</p>`;
+}
+
+function startView() {
+  const fam = family() || [], f = startForm, cat = f.league === "regular" ? fam : fam.concat(guests().filter((g) => !fam.includes(g)));
+  const btn = (a, v, label, on) => `<button class="${on ? "sel" : ""}" data-act="${a}" data-v="${v}">${label}</button>`;
+  const picks = cat.map((p) => { const i = f.players.indexOf(p);
+    return `<button class="${i >= 0 ? "sel" : ""}" data-act="pick" data-v="${esc(p)}">${i >= 0 ? ["①起家", "②", "③", "④"][i] + " " : ""}${esc(p)}</button>`; }).join("");
+  return `<h1>対局を始める</h1>${errBox(err)}
+    <h2>区分</h2><div class="row">${Object.entries(E.LEAGUES).map(([k, v]) => btn("league", k, v, f.league === k)).join("")}</div>
+    <h2>形式</h2><div class="row">${Object.entries(E.FORMATS).map(([k, v]) => btn("format", k, v, f.format === k)).join("")}</div>
+    <h2>対局日・節</h2><div class="row"><input type="date" data-in="date" value="${esc(f.date)}"><input type="number" inputmode="numeric" min="1" data-in="section" placeholder="第◯節" value="${f.section ?? ""}"></div>
+    <h2>席順(起家から順にタップ)</h2><div class="grid2">${picks}</div>
+    ${f.league === "exchange" ? `<div class="row" style="margin-top:8px"><input type="text" data-in="guest" placeholder="交流戦の参加者を追加(6文字以内)" style="font:inherit;min-height:48px;border-radius:12px;border:2px solid var(--line);padding:0 8px;background:var(--card);color:var(--ink)"><button data-act="add-guest" style="flex:0 0 auto">追加</button></div>` : ""}
+    <p class="sub">もう一度タップすると外れます。節番号はC01のメモに必要です。</p>
+    <div class="row sticky"><button data-act="to-home">戻る</button><button class="primary" data-act="create" ${f.players.length === 4 && f.section ? "" : "disabled"}>開始</button></div>`;
+}
+
+function settingsView() {
+  const f = setForm, ph = (i) => `プレイヤー${i + 1}`;
+  return `<h1>通常戦の4人</h1>${errBox(err)}
+    <p class="sub">通常戦に出る4人の名前を入力してください(6文字以内。数字・空白・区切り文字は使えません)。名前はこの端末にだけ保存され、通信しません。C01のメモとして読み込むには、C01に登録されている名前と同じ表記にしてください。</p>
+    ${f.names.map((n, i) => `<div style="margin:6px 0"><input type="text" data-set="${i}" value="${esc(n)}" placeholder="${ph(i)}" maxlength="6" autocomplete="off" style="font:inherit;min-height:48px;width:100%;border-radius:12px;border:2px solid var(--line);padding:0 8px;background:var(--card);color:var(--ink)"></div>`).join("")}
+    ${family() ? '<p class="sub">名前を変えても、保存済みの対局の参加者名・メモは変わりません(新しく始める対局から反映されます)。</p>' : ""}
+    <div class="row sticky"><button data-act="to-home">戻る</button><button class="primary" data-act="save-settings">保存</button></div>`;
+}
+
+function gameView() {
+  const s = state;
+  const cards = s.players.map((p) => {
+    const ri = s.riichi.indexOf(p), pts = s.points[p];
+    return `<button class="pcard ${p === s.dealer ? "dealer" : ""} ${ri >= 0 ? "riichi" : ""}" data-act="riichi" data-v="${esc(p)}" ${s.finished || ri >= 0 ? "disabled" : ""}>
+      ${ri >= 0 ? `<span class="badge">立直 ${ri + 1}</span>` : ""}<span class="wind">${p === s.dealer ? "親・" : ""}${E.WIND_KANJI[s.seat_winds[p]]}家</span><span class="name">${esc(p)}</span>
+      <span class="pts ${pts < 0 ? "neg" : ""}">${fmt(pts)}</span></button>`; }).join("");
+  const rh = s.riichi.length ? s.riichi.map((p, i) => `<span class="sub">${i + 1}. ${esc(p)}${i === 0 ? "(先制)" : "(追っかけ)"}</span>`).join(" → ") : '<span class="sub">立直なし(カードをタップで立直)</span>';
+  const adv = s.advice.map((a) => `<div class="advice">${esc(a.message)}${a.code === "east_check" ? ' <button data-act="sheet-check" style="min-height:40px">点数確認</button>' : ""}</div>`).join("");
+  const canTonpu = s.format === "hanchan" && s.round_wind === "E" && !s.finished;
+  const last = s.hands.slice(-5).reverse().map(handRow).join("");
+  return `${errBox(err)}
+    <div class="head"><div><div class="big">${esc(s.label)}</div><div class="small">${esc(s.league_label)}・${esc(s.format_label)}${s.format_changes.length ? "(途中変更)" : ""}・親 ${esc(s.dealer)}</div></div>
+      <div style="text-align:right"><div class="small">供託</div><b>${fmt(s.pot)}</b></div></div>
+    <div style="margin:8px 0;display:flex;gap:8px;align-items:center">${canTonpu ? '<button data-act="to-tonpu" style="min-height:40px">東風戦に変更</button>' : ""}<div style="flex:1">${rh}</div></div>
+    ${adv}${s.finished ? finishView(s) : ""}
+    <div class="grid2">${cards}</div>
+    <div class="row" style="margin-top:12px"><button class="primary" data-act="sheet-win" data-v="ron" ${s.finished ? "disabled" : ""}>ロン</button>
+      <button class="primary" data-act="sheet-win" data-v="tsumo" ${s.finished ? "disabled" : ""}>ツモ</button>
+      <button class="primary" data-act="sheet-draw" ${s.finished ? "disabled" : ""}>流局</button></div>
+    <div class="row" style="margin-top:8px"><button data-act="undo" ${doc.events.length > 1 ? "" : "disabled"}>取り消し</button>
+      <button data-act="sheet-check">点数確認</button><button data-act="sheet-finish" ${s.finished ? "disabled" : ""}>対局終了</button></div>
+    <button class="primary" data-act="sheet-memo" style="width:100%;margin-top:8px">メモを出力(コピー)</button>
+    <h2>直近の局</h2><div class="list">${last || '<div class="sub">まだありません</div>'}</div>
+    <p class="sub"><a href="#" data-act="to-home">対局一覧へ</a></p>`;
+}
+function handRow(h) {
+  const lab = `${E.WIND_KANJI[h.round_wind]}${h.hand_no}局${h.honba ? h.honba + "本場" : ""}`;
+  let r;
+  if (h.outcome === "draw") r = h.draw_kind === "nine_terminals" ? "九種九牌" : "荒牌流局";
+  else { const w = h.win; r = `${esc(w.winner)} ${w.win_type === "ron" ? "ロン(" + esc(w.deal_in) + ")" : "ツモ"} ${w.yakuman ? "役満" : w.han + "翻" + (w.fu ? w.fu + "符" : "")} ${esc(E.WIN_FORMS[w.win_form])}`; }
+  const d = Object.entries(h.delta).map(([p, v]) => `${esc(p)}${sg(v)}`).join(" ");
+  return `<div><b>${lab}</b> ${r}${h.riichi.length ? `<br><span class="sub">立直: ${h.riichi.map(esc).join("→")}</span>` : ""}<br><span class="sub">${d}</span></div>`;
+}
+function finishView(s) {
+  const f = s.finish, order = [...s.players].sort((a, b) => f.observed[b] - f.observed[a] || s.players.indexOf(a) - s.players.indexOf(b));
+  return `<div class="list" style="margin:8px 0"><div><b>対局終了</b>(実際の最終点)</div>${order.map((p, i) => `<div>${i + 1}位 ${esc(p)} <b>${fmt(f.observed[p])}</b>${f.diff[p] ? ` <span class="neg">(計算値との差 ${sg(f.diff[p])})</span>` : ""}</div>`).join("")}
+    <div>${f.match ? "計算値と一致しました" : '<span class="neg">計算値と一致しません。C01で確認が必要です(メモには実際の値を出力します)</span>'}${f.verification.ok ? "" : '<br><span class="neg">点数検証: ' + f.verification.problems.map(esc).join(" / ") + "</span>"}${f.kyotaku ? `<br><span class="sub">供託 ${fmt(f.kyotaku)} 点は誰にも配分していません</span>` : ""}</div>
+    <div class="sub">間違えたら「取り消し」で再開できます。順位は表示用です。</div></div>`;
+}
+
+// ---------------------------------------------------------------- シート
+function sheetView() {
+  return ({win: winSheet, draw: drawSheet, check: checkSheet, finish: finishSheet, fu: fuSheet, memo: memoSheet, backup: backupSheet})[sheet.kind]();
+}
+const chipBtn = (a, v, label, on, extra = "") => `<button class="${on ? "sel" : ""}" data-act="${a}" data-v="${esc(v)}" ${extra}>${label}</button>`;
+const sErr = () => errBox(sheet.err);
+const COMMON_YAKU = ["門前清自摸和", "一発", "平和", "断么九", "一盃口", "白", "発", "中", "東", "南", "西", "北", "七対子", "三色同順", "一気通貫", "対々和", "混一色", "清一色"];
+
+function winSheet() {
+  const s = state, w = sheet.w;
+  const riichi = w.winner && s.riichi.includes(w.winner);
+  if (riichi) w.win_form = "riichi"; else if (w.win_form === "riichi") w.win_form = null;
+  const ron = w.win_type === "ron";
+  let h = `<h1>${ron ? "ロン" : "ツモ"}</h1>${sErr()}<h2>和了者</h2><div class="chips">${s.players.map((p) => chipBtn("w-winner", p, esc(p), w.winner === p)).join("")}</div>`;
+  if (ron) h += `<h2>放銃者</h2><div class="chips">${s.players.filter((p) => p !== w.winner).map((p) => chipBtn("w-dealin", p, esc(p), w.deal_in === p)).join("")}</div>`;
+  h += `<h2>和了形態</h2><div class="chips">${riichi ? chipBtn("noop", "", "立直(自動)", true) : ["dama", "open"].map((f) => chipBtn("w-form", f, E.WIN_FORMS[f], w.win_form === f)).join("")}</div>`;
+  const names = sheet.moreYaku ? E.YAKU_ROWS.map((r) => r[0]) : COMMON_YAKU;
+  const ok = (n) => { const y = E.YAKU[n]; return !(y.winType && y.winType !== w.win_type) && !(w.win_form === "open" && y.open === null) && !((y.needsRiichi || n === "立直" || n === "ダブル立直") && w.win_form !== "riichi"); };
+  h += `<h2>役</h2><div class="chips">${names.filter(ok).filter((n) => n !== "立直").map((n) => chipBtn("w-yaku", n, esc(n), w.yaku.includes(n))).join("")}
+    <button data-act="w-more">${sheet.moreYaku ? "よく使う役だけ" : "その他の役…"}</button></div>`;
+  const stp = (key, label) => `<div style="flex:1"><div class="sub">${label}</div><div class="stepper"><button data-act="w-dora" data-v="${key}:-1">−</button><b>${w.dora[key]}</b><button data-act="w-dora" data-v="${key}:1">＋</button></div></div>`;
+  h += `<h2>ドラ(槓ドラは表、槓裏は裏に含める)</h2><div class="row">${stp("omote", "表")}${riichi ? stp("ura", "裏") : ""}${stp("aka", "赤")}</div>`;
+  const sug = sheet.pv && sheet.pv.han_suggest;
+  h += `<h2>翻数${w.yakuman ? "" : sug ? ` <span class="sub">(役+ドラの合計: ${sug})</span>` : ""}</h2><div class="chips">${[...Array(13)].map((_, i) => i + 1).map((n) => chipBtn("w-han", n, n, !w.yakuman && w.han === n)).join("")}${chipBtn("w-yakuman", "1", "役満", w.yakuman > 0)}</div>`;
+  if (!w.yakuman && w.han && w.han < 5) {
+    h += `<h2>符</h2><div class="chips">${E.VALID_FU.filter((f) => !(ron && f === 20)).map((f) => chipBtn("w-fu", f, f, w.fu === f)).join("")}<button data-act="fu-open">符計算…</button></div>${w.fu_detail ? `<p class="sub">符計算の内訳: ${w.fu_detail.items.map((i) => esc(i[0]) + i[1]).join("・")}</p>` : ""}`;
+  }
+  h += `<h2>点数</h2>${previewView()}<div class="row sticky"><button data-act="close">閉じる</button><button class="primary" data-act="w-submit" ${sheet.pv && !sheet.pvErr ? "" : "disabled"}>登録</button></div>`;
+  return h;
+}
+function previewView() {
+  if (sheet.pvErr) return `<div class="pv sub">${esc(sheet.pvErr)}</div>`;
+  const p = sheet.pv; if (!p) return '<div class="pv sub">和了者・形態・翻・符を選ぶと点数を表示します</div>';
+  const rows = Object.entries(p.moves).map(([n, v]) => `<div class="l"><span>${esc(n)}</span><b>${sg(v + (n === p.win.winner ? p.kyotaku_won : 0))}</b></div>`).join("");
+  return `<div class="pv">${p.level ? `<b>${esc(p.level)}</b> ` : ""}${p.win.yakuman ? "" : p.win.han + "翻" + (p.win.fu ? p.win.fu + "符" : "")}
+    <div class="sub">立直棒・供託 ${fmt(p.kyotaku_won)} 点は和了者へ(立直の1,000点は支払い済み)</div>${rows}${p.warnings.map((x) => `<div class="advice">${esc(x)}</div>`).join("")}</div>`;
+}
+function drawSheet() {
+  const s = state, d = sheet.d;
+  return `<h1>流局</h1>${sErr()}<h2>荒牌流局(テンパイ/ノーテン)</h2><div class="list">${s.players.map((p) => `<div style="display:flex;gap:8px;align-items:center"><span style="flex:1"><b>${esc(p)}</b>${p === s.dealer ? " (親)" : ""}</span>
+      ${chipBtn("d-t", p + ":1", "テンパイ", d[p] === true)}${chipBtn("d-t", p + ":0", "ノーテン", d[p] === false)}</div>`).join("")}</div>
+    <div class="row" style="margin-top:8px"><button data-act="d-all" data-v="1">全員テンパイ</button><button data-act="d-all" data-v="0">全員ノーテン</button></div>
+    <button class="primary" data-act="d-submit" style="width:100%;margin-top:10px" ${s.players.every((p) => typeof d[p] === "boolean") ? "" : "disabled"}>荒牌流局を登録</button>
+    <h2>途中流局</h2><button data-act="d-nine" style="width:100%">九種九牌(罰符なし・親連荘)</button>
+    <p class="sub">四風連打・四家立直・三家和などは未対応です。</p><div class="row sticky"><button data-act="close">閉じる</button></div>`;
+}
+const obsInputs = (s, o) => `<div class="list">${s.players.map((p) => `<div style="display:flex;gap:8px;align-items:center"><span style="flex:1"><b>${esc(p)}</b><br><span class="sub">アプリ: ${fmt(s.points[p])}</span></span>
+  <input type="number" inputmode="numeric" step="100" data-obs="${esc(p)}" placeholder="実際" value="${o[p] ?? ""}" style="width:120px"></div>`).join("")}</div>`;
+function checkSheet() {
+  return `<h1>点数確認</h1>${sErr()}<p class="sub">アプリの持ち点と実際の点棒を見比べます。違う場合は実際の点数を入れて記録します(記録だけで、持ち点は自動では直しません)。</p>${obsInputs(state, sheet.o)}
+    <div class="row sticky" style="margin-top:10px"><button data-act="close">閉じる</button><button data-act="c-ok">全員一致</button><button class="primary" data-act="c-submit">入力値で記録</button></div>`;
+}
+function finishSheet() {
+  return `<h1>対局終了</h1>${sErr()}<p class="sub">4人の<b>実際の持ち点</b>を入力してください。計算値と照合し、メモの最終点には実際の値を出力します。</p>${obsInputs(state, sheet.o)}
+    <div class="row sticky" style="margin-top:10px"><button data-act="close">閉じる</button><button data-act="f-same">計算値と同じ</button><button class="primary" data-act="f-submit">終了する</button></div>`;
+}
+function fuSheet() {
+  const f = sheet.fc, w = sheet.w, open = w.win_form === "open";
+  const sel = (id, opts, val) => `<select data-fc="${id}">${opts.map(([v, l]) => `<option value="${v}" ${String(val) === String(v) ? "selected" : ""}>${l}</option>`).join("")}</select>`;
+  const melds = f.melds.map((m, i) => `<div class="list" style="margin-bottom:6px"><div><b>面子${i + 1}</b><div class="row">${sel(`m${i}.kind`, [["seq", "順子"], ["trip", "刻子"], ["kan", "槓子"]], m.kind)}
+    ${sel(`m${i}.open`, m.kind === "seq" ? [["false", "門前"], ["true", "副露"]] : [["false", "暗(門前)"], ["true", "明(副露)"]], m.open)}${m.kind !== "seq" ? sel(`m${i}.yao`, [["false", "中張牌"], ["true", "么九牌"]], m.yao) : ""}</div>
+    ${m.kind === "trip" && f.wait === "shanpon" && w.win_type === "ron" ? `<label class="sub"><input type="checkbox" data-fc="m${i}.completed" ${m.completed ? "checked" : ""}> ロンで完成した刻子</label>` : ""}</div></div>`).join("");
+  return `<h1>符計算</h1>${sErr()}<p class="sub">${w.win_type === "ron" ? "ロン" : "ツモ"}・${open ? "副露" : "門前"}で計算します。連風牌の雀頭は4符。</p>
+    <label><input type="checkbox" data-fc="chiitoi" ${f.chiitoi ? "checked" : ""}> 七対子(25符)</label>
+    ${f.chiitoi ? "" : `<h2>待ち</h2>${sel("wait", Object.entries(E.WAIT_LABELS), f.wait)}<h2>雀頭</h2>${sel("pair", Object.entries(E.PAIR_LABELS), f.pair)}<h2>面子</h2>${melds}`}
+    ${sheet.fcRes ? `<div class="pv"><b>${sheet.fcRes.fu}符</b> <span class="sub">(切り上げ前 ${sheet.fcRes.raw})</span><div class="sub">${sheet.fcRes.items.map((i) => esc(i[0]) + " " + i[1]).join(" / ")}</div></div>` : ""}
+    <div class="row sticky" style="margin-top:10px"><button data-act="fu-back">戻る</button><button data-act="fu-calc">計算</button><button class="primary" data-act="fu-use" ${sheet.fcRes ? "" : "disabled"}>この符を使う</button></div>`;
+}
+function memoSheet() {
+  const warns = E.memoWarnings(state, family()), memo = E.generateMemo(state);
+  return `<h1>メモ出力</h1>${warns.length ? warns.map((w) => `<div class="advice">${esc(w)}</div>`).join("") : '<div class="pv">既存C01で警告なく解析できる形式です</div>'}
+    <h2>C01用メモ(iPhoneのメモに貼り付け)</h2><textarea class="memo" readonly data-sel>${esc(memo)}</textarea>
+    <button class="primary" data-act="copy-memo" style="width:100%;margin-top:8px">メモをコピー</button>
+    <h2>別データ(メモに入れられない情報)</h2><p class="sub">和了形態・符の内訳・東風変更・点数確認の記録。C01のメモには入れません。必要なら控えとしてコピーしてください。</p>
+    <button data-act="copy-ext" style="width:100%">拡張データをコピー</button>
+    <h2>バックアップ</h2><button data-act="copy-backup" style="width:100%">この対局の記録(復元用)をコピー</button>
+    <div class="row sticky" style="margin-top:10px"><button data-act="close">閉じる</button></div>`;
+}
+function backupSheet() {
+  return `<h1>バックアップ</h1>${sErr()}<p class="sub">全対局の操作履歴をまとめてコピーします。端末のデータが消えたときは、貼り付けて復元できます(同じIDの対局は上書きしません)。</p>
+    <button class="primary" data-act="copy-all" style="width:100%">全対局をコピー</button>
+    <h2>復元(貼り付け)</h2><textarea class="memo" data-restore placeholder="コピーしたバックアップをここに貼り付け"></textarea>
+    <button data-act="restore" style="width:100%;margin-top:8px">貼り付けた内容を復元</button><div class="row sticky" style="margin-top:10px"><button data-act="close">閉じる</button></div>`;
+}
+
+// ---------------------------------------------------------------- 操作
+function refreshPreview() {
+  const w = sheet.w; sheet.pv = null; sheet.pvErr = "";
+  const ready = w.winner && (w.win_type === "tsumo" || w.deal_in) && w.win_form && (w.yakuman || (w.han && (w.han >= 5 || w.fu)));
+  if (!ready) return;
+  try { sheet.pv = E.previewWin(state, wEvent()); } catch (e) { if (!(e instanceof E.GameError)) throw e; sheet.pvErr = e.message; }
+}
+const wEvent = () => { const w = sheet.w; return {type: "win", win_type: w.win_type, winner: w.winner, deal_in: w.win_type === "ron" ? w.deal_in : null, win_form: w.win_form, yaku: w.yaku,
+  han: w.yakuman ? null : w.han, fu: w.yakuman || (w.han && w.han >= 5) ? null : w.fu, yakuman: w.yakuman, dora: w.dora, fu_detail: w.fu_detail}; };
+const blankFc = () => ({chiitoi: false, wait: "ryanmen", pair: "none", melds: [0, 1, 2, 3].map(() => ({kind: "seq", open: false, yao: false, completed: false}))});
+const todayStr = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
+
+async function copyText(text, okMsg) {
+  try { if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); toast(okMsg); return; } } catch (e) {}
+  const ta = document.querySelector("textarea[data-sel]") || Object.assign(document.createElement("textarea"), {value: text});
+  if (!ta.parentNode) { ta.style.position = "fixed"; ta.style.opacity = "0"; document.body.appendChild(ta); }
+  ta.focus(); ta.select(); ta.setSelectionRange(0, text.length);
+  let ok = false; try { ok = document.execCommand("copy"); } catch (e) {}
+  if (ta.style.opacity === "0") ta.remove();
+  toast(ok ? okMsg : "コピーできませんでした。表示された文字を長押しして選択してください", ok ? 2200 : 5000);
+}
+const backupDoc = (d) => ({format: "c01-mobile-backup", version: 1, games: d});
+
+const H = {
+  "to-settings": () => { err = ""; setFrom = "home"; screen = "settings"; setForm = {names: (family() || ["", "", "", ""]).slice()}; },
+  "save-settings": () => {
+    const names = setForm.names.map((x) => x.trim());
+    if (!names.every((n) => NAME_RE.test(n))) { err = "4人とも、6文字以内で、数字・空白・区切り文字を含まない名前を入力してください"; return; }
+    if (new Set(names).size !== 4) { err = "同じ名前は使えません"; return; }
+    const g = guests().filter((x) => !names.includes(x));
+    if (!LS.set(FAMILY_KEY, JSON.stringify(names))) { err = "端末への保存に失敗しました"; return; }
+    if (g.length !== guests().length) LS.set(GUESTS_KEY, JSON.stringify(g));
+    err = ""; toast("保存しました");
+    if (setFrom === "start") { screen = "start"; startForm = {league: "regular", format: "hanchan", players: [], date: todayStr(), section: null, op: rid()}; } else { screen = "home"; home = Store.list(); }
+  },
+  "to-start": () => { err = ""; if (!family()) { setFrom = "start"; screen = "settings"; setForm = {names: ["", "", "", ""]}; return; } screen = "start"; startForm = {league: "regular", format: "hanchan", players: [], date: todayStr(), section: null, op: rid()}; },
+  "to-home": () => { screen = "home"; err = ""; home = Store.list(); },
+  league: (v) => { startForm.league = v; startForm.players = []; },
+  format: (v) => { startForm.format = v; },
+  pick: (v) => { const a = startForm.players, i = a.indexOf(v); if (i >= 0) a.splice(i, 1); else if (a.length < 4) a.push(v); },
+  "add-guest": () => {
+    const el = document.querySelector("[data-in=guest]"), n = (el.value || "").trim();
+    if (!NAME_RE.test(n) || (family() || []).includes(n)) { err = "参加者名は6文字以内で、数字・空白・区切り文字を含まない、通常戦の4人以外の名前にしてください"; return; }
+    const g = guests(); if (!g.includes(n)) { g.push(n); LS.set(GUESTS_KEY, JSON.stringify(g)); }
+    err = "";
+  },
+  create: () => { try { newGame(startForm); screen = "game"; err = ""; } catch (e) { if (!(e instanceof E.GameError)) throw e; err = e.message; } },
+  open: (v) => { const d = Store.load(v); if (!d) { err = "対局を読み込めません"; return; } try { setDoc(d); screen = "game"; err = ""; } catch (e) { err = "この対局の記録を読み込めません: " + e.message; } },
+  riichi: (v) => { commit({type: "riichi", player: v}); },
+  undo: () => { undo(); },
+  "to-tonpu": () => { commit({type: "format", format: "tonpu"}); },
+  close: () => { sheet = null; },
+  "sheet-win": (v) => { sheet = {kind: "win", w: {win_type: v, winner: null, deal_in: null, win_form: null, yaku: [], han: null, fu: null, yakuman: 0, dora: {omote: 0, ura: 0, aka: 0}, fu_detail: null}}; },
+  "w-winner": (v) => { sheet.w.winner = v; if (sheet.w.deal_in === v) sheet.w.deal_in = null; refreshPreview(); },
+  "w-dealin": (v) => { sheet.w.deal_in = v; refreshPreview(); },
+  "w-form": (v) => { sheet.w.win_form = v; sheet.w.yaku = sheet.w.yaku.filter((n) => !(v === "open" && E.YAKU[n].open === null)); refreshPreview(); },
+  "w-yaku": (v) => { const a = sheet.w.yaku, i = a.indexOf(v); if (i >= 0) a.splice(i, 1); else a.push(v); refreshPreview(); },
+  "w-more": () => { sheet.moreYaku = !sheet.moreYaku; },
+  "w-dora": (v) => { const [k, d] = v.split(":"); sheet.w.dora[k] = Math.max(0, Math.min(k === "aka" ? 3 : 20, sheet.w.dora[k] + Number(d))); refreshPreview(); },
+  "w-han": (v) => { sheet.w.han = Number(v); sheet.w.yakuman = 0; if (sheet.w.han >= 5) { sheet.w.fu = null; sheet.w.fu_detail = null; } refreshPreview(); },
+  "w-yakuman": () => { Object.assign(sheet.w, {yakuman: 1, han: null, fu: null, fu_detail: null}); refreshPreview(); },
+  "w-fu": (v) => { sheet.w.fu = Number(v); sheet.w.fu_detail = null; refreshPreview(); },
+  "w-submit": () => { commit(wEvent()); },
+  "fu-open": () => { sheet = Object.assign({}, sheet, {kind: "fu", fc: blankFc(), fcRes: null, err: ""}); },
+  "fu-back": () => { sheet.kind = "win"; sheet.err = ""; },
+  "fu-calc": () => { const f = sheet.fc, w = sheet.w;
+    try { sheet.fcRes = E.calcFu({win: w.win_type, closed: w.win_form !== "open", chiitoi: f.chiitoi, wait: f.wait, pair: f.pair, melds: f.melds.map((m) => ({kind: m.kind, open: m.open, yao: m.kind === "seq" ? false : m.yao, completed: m.completed}))}); sheet.err = ""; }
+    catch (e) { if (!(e instanceof E.GameError)) throw e; sheet.fcRes = null; sheet.err = e.message; } },
+  "fu-use": () => { const r = sheet.fcRes; sheet.w.fu = r.fu; sheet.w.fu_detail = {items: r.items, raw: r.raw, input: sheet.fc}; sheet.kind = "win"; refreshPreview(); },
+  "sheet-draw": () => { sheet = {kind: "draw", d: {}}; },
+  "d-t": (v) => { const [p, t] = v.split(/:(?=[01]$)/); sheet.d[p] = t === "1"; },
+  "d-all": (v) => { state.players.forEach((p) => { sheet.d[p] = v === "1"; }); },
+  "d-submit": () => { commit({type: "draw", kind: "exhaustive", tenpai: Object.fromEntries(state.players.map((p) => [p, sheet.d[p]]))}); },
+  "d-nine": () => { commit({type: "draw", kind: "nine_terminals"}); },
+  "sheet-check": () => { sheet = {kind: "check", o: {}}; },
+  "c-ok": () => { commit({type: "check", observed: null}); },
+  "c-submit": () => { const o = readObs(); if (o) commit({type: "check", observed: o}); },
+  "sheet-finish": () => { sheet = {kind: "finish", o: {}}; },
+  "f-same": () => { commit({type: "finish", observed: Object.assign({}, state.points)}); },
+  "f-submit": () => { const o = readObs(); if (o) commit({type: "finish", observed: o}); },
+  "sheet-memo": () => { sheet = {kind: "memo"}; },
+  "copy-memo": () => copyText(E.generateMemo(state), "メモをコピーしました。iPhoneのメモに貼り付けてください"),
+  "copy-ext": () => copyText(JSON.stringify(E.extData(state, {id: doc.id, start_op: doc.start_op}), null, 1), "拡張データをコピーしました"),
+  "copy-backup": () => copyText(JSON.stringify(backupDoc([doc])), "この対局の記録をコピーしました"),
+  "sheet-backup": () => { sheet = {kind: "backup"}; },
+  "copy-all": () => copyText(JSON.stringify(backupDoc(Store.list().map((g) => Store.load(g.id)).filter(Boolean))), "全対局をコピーしました"),
+  restore: () => {
+    const t = (document.querySelector("[data-restore]") || {}).value || ""; let n = 0;
+    try {
+      const b = JSON.parse(t); if (b.format !== "c01-mobile-backup" || !Array.isArray(b.games)) throw new Error("形式が違います");
+      for (const d of b.games) {
+        if (!d || typeof d.id !== "string" || !/^[0-9a-f]{12}$/.test(d.id) || !Array.isArray(d.events)) continue;
+        E.replay(d.events);                        // 壊れた記録は取り込まない
+        if (Store.load(d.id)) continue;            // 既存の対局は上書きしない
+        if (d.start_op && Store.list().some((g) => g.start_op === d.start_op)) continue;   // 同じ開始操作の対局を二重に作らない
+        d.undo_log = Array.isArray(d.undo_log) ? d.undo_log : []; d.rev = Number.isInteger(d.rev) ? d.rev : 1;
+        if (!Store.save(d)) throw new Error("保存に失敗しました"); n++;
+      }
+      sheet = null; home = Store.list(); toast(`${n}件を復元しました`);
+    } catch (e) { sheet.err = "復元できません: " + e.message; }
+  },
+  noop: () => {},
+};
+function readObs() {
+  const o = {}; for (const p of state.players) { const v = sheet.o[p]; if (v === undefined || v === "") { sheet.err = "4人分の実際の点数を入力してください"; return null; } o[p] = Number(v); }
+  return o;
+}
+
+document.addEventListener("click", (e) => {
+  if (e.target.id === "sheet-bg") { sheet = null; render(); return; }
+  const el = e.target.closest("[data-act]"); if (!el || el.disabled) return;
+  e.preventDefault();
+  const fn = H[el.dataset.act]; if (!fn) return;
+  if (sheet) sheet.err = "";
+  const r = fn(el.dataset.v);
+  if (r && r.then) r.then(render); else render();
+});
+document.addEventListener("input", (e) => {
+  const t = e.target;
+  if (t.dataset.set !== undefined && setForm) setForm.names[Number(t.dataset.set)] = t.value;
+  else if (t.dataset.obs && sheet) sheet.o[t.dataset.obs] = t.value;
+  else if (t.dataset.in === "date") startForm.date = t.value;
+  else if (t.dataset.in === "section") { startForm.section = t.value ? Number(t.value) : null; const b = document.querySelector("[data-act=create]"); if (b) b.disabled = !(startForm.players.length === 4 && startForm.section); }
+});
+document.addEventListener("change", (e) => {
+  const k = e.target.dataset.fc; if (!k || !sheet) return;
+  const f = sheet.fc, val = e.target.type === "checkbox" ? e.target.checked : e.target.value;
+  if (k === "chiitoi") f.chiitoi = val; else if (k === "wait" || k === "pair") f[k] = val;
+  else { const [m, field] = k.split("."); const i = Number(m.slice(1)); f.melds[i][field] = field === "kind" ? val : (field === "completed" ? val : val === "true"); }
+  sheet.fcRes = null; render();
+});
+
+// ---------------------------------------------------------------- 起動
+(async function init() {
+  if ("serviceWorker" in navigator && window.isSecureContext) {
+    try { await navigator.serviceWorker.register("sw.js"); swStatus = "有効(通信なしで起動できます)"; } catch (e) { swStatus = "登録に失敗しました"; }
+  } else swStatus = "無効(HTTPSまたはlocalhostで開いたときだけ使えます)";
+  try { if (navigator.storage && navigator.storage.persist) persisted = (await navigator.storage.persisted()) || (await navigator.storage.persist()); } catch (e) {}
+  if (!LS.set("c01pwa:v1:probe", "1")) { saveFailed = true; }
+  LS.del("c01pwa:v1:probe");
+  const last = LS.get("c01pwa:v1:last"), d = last && Store.load(last);
+  if (d) { try { setDoc(d); screen = "game"; } catch (e) { err = "前回の対局を読み込めません: " + e.message; } }
+  if (screen === "home") home = Store.list();
+  render();
+})();
