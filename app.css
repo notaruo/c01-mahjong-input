@@ -59,3 +59,7 @@ input[type=date]{font:inherit;min-height:48px;width:100%;border-radius:12px;bord
 .dora-label{font-weight:700;white-space:nowrap}
 .dora-row button{min-width:0;min-height:48px;padding:0;font-size:22px;line-height:1}
 .dora-row b{text-align:center;font-size:22px;font-variant-numeric:tabular-nums}
+.gitem{display:flex;gap:8px;align-items:stretch;margin-bottom:8px}
+.gopen{flex:1 1 0;min-width:0;text-align:left}
+.gdel{flex:0 0 auto;min-width:64px;padding:8px 10px}
+.danger{border-color:var(--bad)}

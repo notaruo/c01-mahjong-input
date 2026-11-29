@@ -384,8 +384,7 @@ function applyEvent(s, ev) {
     const f = ev.format;
     if (!FORMATS[f]) fail("形式が不正です");
     if (f === s.format) fail(`すでに${FORMATS[f]}です`);
-    if (!(s.format === "hanchan" && f === "tonpu")) fail("途中で変更できるのは半荘戦→東風戦だけです");
-    if (s.round_wind !== "E") fail("南場以降は東風戦に変更できません");
+    if (s.round_wind !== "E") fail("南場以降は形式を変更できません");        // 半荘戦⇄東風戦。東場のうちだけ
     s.format_changes.push({from: s.format, to: f, at_seq: s.hands.length + 1, label: handLabel(s)});
     s.format = f;
   } else if (t === "check") {

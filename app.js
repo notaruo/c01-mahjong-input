@@ -73,7 +73,7 @@ function undo() {
   toast(`取り消しました(${describe(removed)})`);
 }
 function describe(e) {
-  return ({riichi: `${e.player}の立直`, riichi_cancel: `${e.player}の立直解除`, win: `${e.winner}の${e.win_type === "ron" ? "ロン" : "ツモ"}`, draw: "流局", format: "東風戦への変更", check: "点数確認", finish: "対局終了"})[e.type] || "操作";
+  return ({riichi: `${e.player}の立直`, riichi_cancel: `${e.player}の立直解除`, win: `${e.winner}の${e.win_type === "ron" ? "ロン" : "ツモ"}`, draw: "流局", format: `${E.FORMATS[e.format]}への変更`, check: "点数確認", finish: "対局終了"})[e.type] || "操作";
 }
 function newGame(form) {
   const dup = Store.list().find((g) => g.start_op === form.op);        // 同じ開始操作(二重タップ・再送)では作らない
@@ -99,12 +99,13 @@ const family = () => { try { const a = JSON.parse(LS.get(FAMILY_KEY) || "null");
 const guests = () => { try { return JSON.parse(LS.get(GUESTS_KEY) || "[]").filter((x) => typeof x === "string"); } catch (e) { return []; } };
 
 function homeView() {
-  const list = home.map((g) => `<button data-act="open" data-v="${g.id}" style="width:100%;text-align:left;margin-bottom:8px">
-    <b>${esc(g.league_label || "")}${g.format_label ? "・" + esc(g.format_label) : ""}</b> ${g.finished ? "(終了)" : esc(g.label)}${g.section ? ` 第${g.section}節` : ""}<br><span class="sub">${esc(g.date || "")} ${esc(g.players.join(" / "))}</span></button>`).join("");
+  const list = home.map((g) => `<div class="gitem"><button class="gopen" data-act="open" data-v="${g.id}">
+    <b>${esc(g.league_label || "")}${g.format_label ? "・" + esc(g.format_label) : ""}</b> ${g.finished ? "(終了)" : g.broken ? esc(g.label) : "進行中・" + esc(g.label)}${g.section ? ` 第${g.section}節` : ""}<br><span class="sub">${esc(g.date || "")} ${esc(g.players.join(" / "))}</span></button>
+    <button class="gdel danger" data-act="ask-delete" data-v="${g.id}" aria-label="この対局を削除">削除</button></div>`).join("");
   return `<h1>対局入力</h1>${errBox(err)}
     ${family() ? "" : '<div class="advice">はじめに、通常戦で使う4人の名前を設定してください。</div>'}
     <button class="primary" data-act="to-start" style="width:100%;min-height:64px;font-size:18px">新しい対局を始める</button>
-    <h2>この端末に保存されている対局</h2>${list || '<p class="sub">まだありません</p>'}
+    <h2>この端末に保存されている対局</h2>${list ? '<p class="sub">進行中の対局をタップすると続きから再開できます。</p>' : ""}${list || '<p class="sub">まだありません</p>'}
     <h2>通常戦の4人</h2><div class="row"><button data-act="to-settings">${family() ? esc(family().join(" / ")) + "(変更)" : "名前を設定する"}</button></div>
     <h2>バックアップ</h2><div class="row"><button data-act="sheet-backup">全対局をコピー/復元</button></div>
     <p class="status">保存先: この端末のブラウザ内(通信しません)。オフライン起動: ${esc(swStatus)}。${persisted === true ? "消去されにくい保存: 許可済み。" : persisted === false ? "消去されにくい保存: 未許可(ホーム画面に追加すると安定します)。" : ""}<br>
@@ -119,7 +120,7 @@ function startView() {
   return `<h1>対局を始める</h1>${errBox(err)}
     <h2>区分</h2><div class="row">${Object.entries(E.LEAGUES).map(([k, v]) => btn("league", k, v, f.league === k)).join("")}</div>
     <h2>形式</h2><div class="row">${Object.entries(E.FORMATS).map(([k, v]) => btn("format", k, v, f.format === k)).join("")}</div>
-    <p class="sub">${f.format === "tonpu" ? "東風戦: 東場(東4局)で終了します。" : "半荘戦: 東場・南場(南4局)で終了します。東場のうちは、対局中に東風戦へ変更できます。"}</p>
+    <p class="sub">${f.format === "tonpu" ? "東風戦: 東場(東4局)で終了します。東場のうちは、対局中に半荘戦へ変更できます。" : "半荘戦: 東場・南場(南4局)で終了します。東場のうちは、対局中に東風戦へ変更できます。"}</p>
     <h2>対局日・節</h2><div class="row"><input type="date" data-in="date" value="${esc(f.date)}"><input type="number" inputmode="numeric" min="1" data-in="section" placeholder="第◯節" value="${f.section ?? ""}"></div>
     <h2>席順(起家から順にタップ)</h2><div class="grid2">${picks}</div>
     ${f.league === "exchange" ? `<div class="row" style="margin-top:8px"><input type="text" data-in="guest" placeholder="交流戦の参加者を追加(6文字以内)" style="font:inherit;min-height:48px;border-radius:12px;border:2px solid var(--line);padding:0 8px;background:var(--card);color:var(--ink)"><button data-act="add-guest" style="flex:0 0 auto">追加</button></div>` : ""}
@@ -145,11 +146,11 @@ function gameView() {
       <span class="pts ${pts < 0 ? "neg" : ""}">${fmt(pts)}</span>${ri >= 0 && !s.finished ? '<span class="hint">もう一度タップで解除</span>' : ""}</button>`; }).join("");
   const rh = s.riichi.length ? s.riichi.map((p, i) => `<span class="sub">${i + 1}. ${esc(p)}${i === 0 ? "(先制)" : "(追っかけ)"}</span>`).join(" → ") : '<span class="sub">立直なし(カードをタップで立直。間違えたらもう一度タップで解除)</span>';
   const adv = s.advice.map((a) => `<div class="advice">${esc(a.message)}${a.code === "east_check" ? ' <button data-act="sheet-check" style="min-height:40px">点数確認</button>' : ""}</div>`).join("");
-  const canTonpu = s.format === "hanchan" && s.round_wind === "E" && !s.finished;
-  const fmtNote = s.finished ? "" : s.format === "tonpu" ? (s.format_changes.length ? "東風戦に変更済みです(半荘戦には戻せません。戻すときは「取り消し」)" : "東風戦(東場のみ)") :
-    canTonpu ? "東場のうちは東風戦に変更できます(間違えたら「取り消し」で戻せます)" : "南場以降は東風戦に変更できません";
-  const fmtCtl = `<div class="seg" role="group" aria-label="対局形式"><button class="${s.format === "hanchan" ? "sel" : ""}" data-act="noop" ${s.format === "tonpu" || s.finished ? "disabled" : ""} aria-pressed="${s.format === "hanchan"}">半荘戦</button>
-    <button class="${s.format === "tonpu" ? "sel" : ""}" data-act="${s.format === "tonpu" ? "noop" : "to-tonpu"}" ${canTonpu || s.format === "tonpu" ? "" : "disabled"} aria-pressed="${s.format === "tonpu"}">東風戦</button></div><div class="sub" style="margin:4px 0 8px">${esc(fmtNote)}</div>`;
+  const canSwitch = !s.finished && s.round_wind === "E", target = s.format === "hanchan" ? "tonpu" : "hanchan";
+  const fmtNote = s.finished ? "" : canSwitch ? `東場のうちは${E.FORMATS[target]}へ変更できます(間違えたら「取り消し」で戻せます)` : "南場以降は形式を変更できません";
+  const fbtn = (f) => s.format === f ? `<button class="sel" data-act="noop" aria-pressed="true" ${s.finished ? "disabled" : ""}>${E.FORMATS[f]}</button>`
+    : `<button data-act="to-format" data-v="${f}" aria-pressed="false" ${canSwitch ? "" : "disabled"}>${E.FORMATS[f]}</button>`;
+  const fmtCtl = `<div class="seg" role="group" aria-label="対局形式">${fbtn("hanchan")}${fbtn("tonpu")}</div><div class="sub" style="margin:4px 0 8px">${esc(fmtNote)}</div>`;
   const last = s.hands.slice(-5).reverse().map(handRow).join("");
   return `${errBox(err)}
     <div class="head"><div><div class="big">${esc(s.label)}</div><div class="small">${esc(s.league_label)}・${esc(s.format_label)}${s.format_changes.length ? "(途中変更)" : ""}・親 ${esc(s.dealer)}</div></div>
@@ -164,6 +165,7 @@ function gameView() {
       <button data-act="sheet-check">点数確認</button><button data-act="sheet-finish" ${s.finished ? "disabled" : ""}>対局終了</button></div>
     <button class="primary" data-act="sheet-memo" style="width:100%;margin-top:8px">メモを出力(コピー)</button>
     <h2>直近の局</h2><div class="list">${last || '<div class="sub">まだありません</div>'}</div>
+    ${s.finished ? "" : '<button data-act="save-leave" style="width:100%;margin-top:8px">一時保存して一覧へ</button><p class="sub">入力は操作のたびに自動で保存されています。ここを押すと保存を確認して一覧へ戻ります(終了にはなりません。一覧から続きを再開できます)。</p>'}
     <p class="sub"><a href="#" data-act="to-home">対局一覧へ</a></p>`;
 }
 function handRow(h) {
@@ -183,7 +185,7 @@ function finishView(s) {
 
 // ---------------------------------------------------------------- シート
 function sheetView() {
-  return ({win: winSheet, draw: drawSheet, check: checkSheet, finish: finishSheet, fu: fuSheet, memo: memoSheet, backup: backupSheet})[sheet.kind]();
+  return ({win: winSheet, draw: drawSheet, check: checkSheet, finish: finishSheet, fu: fuSheet, memo: memoSheet, backup: backupSheet, del: deleteSheet})[sheet.kind]();
 }
 const chipBtn = (a, v, label, on, extra = "") => `<button class="${on ? "sel" : ""}" data-act="${a}" data-v="${esc(v)}" ${extra}>${label}</button>`;
 const sErr = () => errBox(sheet.err);
@@ -289,6 +291,14 @@ function memoSheet() {
     <h2>バックアップ</h2><button data-act="copy-backup" style="width:100%">この対局の記録(復元用)をコピー</button>
     <div class="row sticky" style="margin-top:10px"><button data-act="close">閉じる</button></div>`;
 }
+function deleteSheet() {
+  const g = home.find((x) => x.id === sheet.id) || {players: [], label: ""};
+  return `<h1>対局を削除</h1>${sErr()}<p class="sub">次の対局をこの端末から削除します。</p>
+    <div class="list"><div><b>${esc(g.league_label || "")}${g.format_label ? "・" + esc(g.format_label) : ""}</b> ${g.finished ? "(終了)" : esc(g.label || "")}${g.section ? ` 第${g.section}節` : ""}</div>
+      <div>${esc(g.date || "")}<br>${esc(g.players.join(" / "))}</div></div>
+    <div class="advice"><b>削除すると元に戻せません。</b>この対局の記録(操作履歴)がこの端末から消え、取り消しも復元もできません(事前に「バックアップ」でコピーしてあれば、そこから復元できます)。他の対局・名前の設定には影響しません。</div>
+    <div class="row sticky"><button data-act="close">キャンセル</button><button class="danger" data-act="do-delete" data-v="${esc(sheet.id)}" style="font-weight:700">削除する</button></div>`;
+}
 function backupSheet() {
   return `<h1>バックアップ</h1>${sErr()}<p class="sub">全対局の操作履歴をまとめてコピーします。端末のデータが消えたときは、貼り付けて復元できます(同じIDの対局は上書きしません)。</p>
     <button class="primary" data-act="copy-all" style="width:100%">全対局をコピー</button>
@@ -350,7 +360,22 @@ const H = {
     else commit({type: "riichi", player: v});
   },
   undo: () => { undo(); },
-  "to-tonpu": () => { if (commit({type: "format", format: "tonpu"})) toast("東風戦に変更しました(間違えたら「取り消し」で戻せます)"); },
+  "to-format": (v) => { if (commit({type: "format", format: v})) toast(`${E.FORMATS[v]}に変更しました(間違えたら「取り消し」で戻せます)`); },
+  "save-leave": () => {           // 保存は操作のたびに済んでいる。ここでは書き直して読み戻し、確認できたときだけ一覧へ戻る(終了にはしない)
+    if (!persist()) { toast("保存に失敗しました。一覧へは戻りません。「メモ」→「この対局の記録(復元用)をコピー」で退避してください", 6000); return; }
+    const d = Store.load(doc.id);
+    if (!d || d.rev !== doc.rev || JSON.stringify(d.events) !== JSON.stringify(doc.events)) { saveFailed = true; banner(); toast("保存した内容を確認できませんでした。一覧へは戻りません", 6000); return; }
+    LS.del("c01pwa:v1:last"); screen = "home"; err = ""; home = Store.list();      // 次回起動は一覧から(自動で開き直さない)
+    toast("一時保存しました。一覧の「進行中」から続きを再開できます");
+  },
+  "ask-delete": (v) => { sheet = {kind: "del", id: v}; },
+  "do-delete": (v) => {           // この対局の保存データだけを消す(他の対局・名前設定・バックアップ用の保存は触らない)。消えたことを読み戻して確認する
+    const key = PREFIX + v;
+    if (LS.get(key) !== null) { LS.del(key); if (LS.get(key) !== null) { sheet.err = "削除できませんでした(端末の保存領域を変更できません)。この対局は残っています"; return; } }
+    if (LS.get("c01pwa:v1:last") === v) LS.del("c01pwa:v1:last");
+    if (doc && doc.id === v) { doc = null; state = null; }
+    sheet = null; home = Store.list(); toast("対局を削除しました(元に戻せません)");
+  },
   close: () => { sheet = null; },
   "sheet-win": (v) => { sheet = {kind: "win", w: {win_type: v, winner: null, deal_in: null, win_form: null, yaku: [], han: null, fu: null, yakuman: 0, dora: {omote: 0, ura: 0, aka: 0}, fu_detail: null, han_manual: false, fu_manual: false}}; refreshPreview(); },
   "w-winner": (v) => { sheet.w.winner = v; if (sheet.w.deal_in === v) sheet.w.deal_in = null; refreshPreview(); },
