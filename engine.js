@@ -402,9 +402,17 @@ function applyEvent(s, ev) {
   } else fail(`未知の操作です: ${t}`);
 }
 
-// ---- 過去局の修正(amend)。操作列は書き換えず、末尾に「第seq局の立直を追加/解除」を追記する。
+// ---- 過去局の修正(amend)。操作列は書き換えず、末尾に修正を追記する。
+//   riichi_add / riichi_remove: 第seq局の(和了者以外の)立直を追加/解除
+//   win_edit: 第seq局の和了内容(EDIT_KEYS だけ)を差し替える。和了者本人の立直は win_form(立直かどうか)に合わせて同時に付け外しする
 // replay() が、対象局の和了/流局の直前にその修正を差し込んでから通常どおり再生する(以降の持ち点・供託は自動で再計算される)。
-const AMEND_OPS = ["riichi_add", "riichi_remove"];
+const AMEND_OPS = ["riichi_add", "riichi_remove", "win_edit"];
+const EDIT_KEYS = ["win_form", "yaku", "han", "fu", "yakuman", "dora", "fu_detail"];     // 和了者・放銃者・ロン/ツモは含めない
+function checkEditShape(w) {
+  if (!w || typeof w !== "object" || Array.isArray(w)) fail("和了内容の指定が不正です");
+  if (Object.keys(w).some((k) => !EDIT_KEYS.includes(k))) fail("和了者・放銃者・ロン/ツモなど、修正できない項目が含まれています");
+  if (EDIT_KEYS.some((k) => k !== "fu_detail" && !Object.prototype.hasOwnProperty.call(w, k))) fail("和了内容の指定が不足しています");
+}
 function collectAmends(events) {                  // 修正の形・対象局・終了前かを、再生の前に検査する。{局番号: [修正...]}
   const by = {};
   let ended = 0, fin = false;
@@ -416,41 +424,77 @@ function collectAmends(events) {                  // 修正の形・対象局・
       if (fin) fail("終了済みの対局は修正できません(取り消して再開してから修正してください)");
       if (!AMEND_OPS.includes(e.op)) fail(`未知の修正です: ${e.op}`);
       if (!isInt(e.seq) || e.seq < 1 || e.seq > ended) fail("存在しない局は修正できません");
+      if (e.op === "win_edit") checkEditShape(e.win);
       (by[e.seq] = by[e.seq] || []).push(e);
     }
   }
   return by;
 }
-function applyAmends(s, list, endEv) {              // 対象局の和了/流局の直前(その局の立直が出そろった状態)で適用する
-  if (!list) return;
-  for (const a of list) {
-    const p = a.player;
-    if (!s.players.includes(p)) fail("立直者が不正です");
-    if (endEv.type === "win" && endEv.winner === p) fail("和了者本人の立直は修正できません(立直の有無は役・裏ドラ・翻数・符と連動するため、今回は対象外です)");
-    if (a.op === "riichi_add") {
-      if (s.riichi.includes(p)) fail(`${p}は${s.hands.length + 1}局目で立直済みです`);
-      if (s.points[p] < RIICHI_STICK) fail(`${p}の持ち点が${RIICHI_STICK}点未満になるため、${s.hands.length + 1}局目の立直を追加できません`);
-      s.riichi.push(p); s.points[p] -= RIICHI_STICK;
-    } else {
-      if (!s.riichi.includes(p)) fail(`${p}は${s.hands.length + 1}局目で立直していません`);
-      s.riichi.splice(s.riichi.indexOf(p), 1); s.points[p] += RIICHI_STICK;
-    }
-    s.amendments.push({seq: s.hands.length + 1, op: a.op, player: p});
+function amendRiichi(s, p, add) {
+  const no = s.hands.length + 1;
+  if (add) {
+    if (s.riichi.includes(p)) fail(`${p}は${no}局目で立直済みです`);
+    if (s.points[p] < RIICHI_STICK) fail(`${p}の持ち点が${RIICHI_STICK}点未満になるため、${no}局目の立直を追加できません`);
+    s.riichi.push(p); s.points[p] -= RIICHI_STICK;
+  } else {
+    if (!s.riichi.includes(p)) fail(`${p}は${no}局目で立直していません`);
+    s.riichi.splice(s.riichi.indexOf(p), 1); s.points[p] += RIICHI_STICK;
   }
 }
-function replay(events) {
+// 対象局の和了/流局の直前(その局の立直が出そろった状態)で適用する。戻り値は、実際に再生する和了/流局の操作
+function applyAmends(s, list, endEv) {
+  let end = endEv;
+  for (const a of list || []) {
+    const seq = s.hands.length + 1;
+    if (a.op === "win_edit") {
+      if (end.type !== "win") fail("流局の局は和了内容を修正できません");
+      const p = end.winner;
+      if (!s.players.includes(p)) fail("和了者を選んでください");
+      const on = s.riichi.includes(p), want = a.win.win_form === "riichi";
+      if (on !== want) amendRiichi(s, p, want);
+      end = Object.assign({type: "win", win_type: end.win_type, winner: p, deal_in: end.deal_in === undefined ? null : end.deal_in}, a.win);
+      winMoves(s, normalizeWin(s, end).win);                      // 途中の修正も、それぞれ既存の入力規則・点数計算を満たすこと
+      s.amendments.push({seq, op: a.op, player: p, riichi: on === want ? null : want ? "add" : "remove"});
+    } else {
+      const p = a.player;
+      if (!s.players.includes(p)) fail("立直者が不正です");
+      if (end.type === "win" && end.winner === p) fail("和了者本人の立直は、役・裏ドラ・翻数と連動するため「和了内容を修正」で変更してください");
+      amendRiichi(s, p, a.op === "riichi_add");
+      s.amendments.push({seq, op: a.op, player: p});
+    }
+  }
+  return end;
+}
+// stopSeq を指定すると、第stopSeq局の和了/流局の直前(修正適用後)の状態を返す
+function replay(events, stopSeq) {
   if (!events || !events.length || events[0].type !== "start") fail("対局が開始されていません");
   const s = newState(events[0]), by = collectAmends(events);
   for (let i = 1; i < events.length; i++) {
-    const e = events[i];
+    let e = events[i];
     if (e.type === "amend") continue;                 // 対象局の終わりで適用済み
-    const seq = s.hands.length + 1;
-    if (e.type === "win" || e.type === "draw") { requireOpen(s); applyAmends(s, by[seq], e); }
+    const seq = s.hands.length + 1, ends = e.type === "win" || e.type === "draw";
+    if (ends) {
+      requireOpen(s); e = applyAmends(s, by[seq], e);
+      if (stopSeq === seq) return s;
+    }
     applyEvent(s, e);
-    if ((e.type === "win" || e.type === "draw") && by[seq]) s.hands[seq - 1].amended = by[seq].map((a) => ({op: a.op, player: a.player}));
+    if (ends && by[seq]) s.hands[seq - 1].amended = s.amendments.filter((a) => a.seq === seq).map((a) => {
+      const o = Object.assign({}, a); delete o.seq; return o; });
   }
+  if (stopSeq !== undefined) fail("存在しない局は修正できません");
   return s;
 }
+// 和了内容の修正画面用: 対象局の和了直前の状態(親・場風・本場・供託・立直者)と、現在の和了内容。保存データは変えない
+function winEditContext(events, seq) {
+  const full = replay(events);
+  if (full.finished) fail("終了済みの対局は修正できません(取り消して再開してから修正してください)");
+  const h = full.hands[seq - 1];
+  if (!h) fail("存在しない局は修正できません");
+  if (!h.win) fail("流局の局は和了内容を修正できません");
+  return {state: replay(events, seq), win: h.win};
+}
+// 和了内容の同一性(役の並び順は区別しない)
+const winKey = (h) => h.win ? JSON.stringify([h.win.win_form, h.win.yaku.slice().sort(), h.win.han, h.win.fu, h.win.yakuman, h.win.dora, h.win.fu_detail, h.riichi.includes(h.win.winner)]) : "";
 
 // 局進行の指紋: 後続局の同一性(局順序・親・本場・和了/流局・連荘・和了者・放銃者)。点数や供託は含めない
 function flowFingerprint(s) {
@@ -470,6 +514,12 @@ function amendPreview(events, ev) {
   const v = verification(after);
   if (!v.ok) fail("修正後の点数検証に失敗しました: " + v.problems.join(" / "));
   const h0 = before.hands[ev.seq - 1], h1 = after.hands[ev.seq - 1], hands = [];
+  if (ev.op === "win_edit") {
+    const same = (k) => h0.win[k] === h1.win[k];
+    if (!["winner", "win_type", "deal_in"].every(same)) fail("和了者・放銃者・ロン/ツモは変更できません");
+    if (winKey(h0) === winKey(h1)) fail("変更がありません");
+  }
+  const detail = (h) => h.win ? {win: h.win, payments: h.payments, level: h.level, kyotaku_won: h.kyotaku_won, warnings: h.warnings} : null;
   for (let i = ev.seq - 1; i < after.hands.length; i++) {
     const a = before.hands[i], b = after.hands[i];
     if (JSON.stringify([a.end_points, a.delta, a.kyotaku_after, a.riichi]) !== JSON.stringify([b.end_points, b.delta, b.kyotaku_after, b.riichi]))
@@ -483,8 +533,9 @@ function amendPreview(events, ev) {
   const warnings = [];
   if (bad(after) > bad(before)) warnings.push(`点数確認との不一致が${bad(before)}件から${bad(after)}件に増えます(実際の持ち点と合わなくなる点数確認があります)`);
   else if (bad(after) < bad(before)) warnings.push(`点数確認との不一致が${bad(before)}件から${bad(after)}件に減ります`);
-  return {state: after, target: {seq: ev.seq, label: handName(h0), op: ev.op, player: ev.player, riichi_before: h0.riichi, riichi_after: h1.riichi,
-      kyotaku_after_before: h0.kyotaku_after, kyotaku_after_after: h1.kyotaku_after},
+  return {state: after, target: {seq: ev.seq, label: handName(h0), op: ev.op, player: ev.op === "win_edit" ? h0.win.winner : ev.player,
+      riichi_before: h0.riichi, riichi_after: h1.riichi, kyotaku_after_before: h0.kyotaku_after, kyotaku_after_after: h1.kyotaku_after,
+      win_before: detail(h0), win_after: detail(h1)},
     flow_same: true, hands, points, pot: {before: potOf(before), after: potOf(after)}, kyotaku: {before: before.kyotaku, after: after.kyotaku},
     checks, checks_bad: {before: bad(before), after: bad(after)}, warnings};
 }
@@ -592,6 +643,6 @@ function extData(s, meta) {
 }
 
 root.Engine = {GameError, START_POINTS, RIICHI_STICK, WINDS, WIND_KANJI, LEAGUES, FORMATS, WIN_FORMS, YAKU, YAKU_ROWS, VALID_FU, WAIT_LABELS, PAIR_LABELS,
-  calcScore, calcFu, autoHan, autoFu, windKind, startEvent, replay, applyEvent, previewWin, publicState, suggestHan, verification, amendPreview, flowFingerprint, generateMemo, memoWarnings, extData, handLabel};
+  calcScore, calcFu, autoHan, autoFu, windKind, startEvent, replay, applyEvent, previewWin, publicState, suggestHan, verification, amendPreview, winEditContext, flowFingerprint, generateMemo, memoWarnings, extData, handLabel};
 if (typeof module !== "undefined" && module.exports) module.exports = root.Engine;
 })(typeof self !== "undefined" ? self : globalThis);
