@@ -73,7 +73,7 @@ function undo() {
   toast(`取り消しました(${describe(removed)})`);
 }
 function describe(e) {
-  return ({riichi: `${e.player}の立直`, riichi_cancel: `${e.player}の立直解除`, win: `${e.winner}の${e.win_type === "ron" ? "ロン" : "ツモ"}`, draw: "流局", format: `${E.FORMATS[e.format]}への変更`, check: "点数確認", finish: "対局終了"})[e.type] || "操作";
+  return ({riichi: `${e.player}の立直`, riichi_cancel: `${e.player}の立直解除`, win: `${e.winner}の${e.win_type === "ron" ? "ロン" : "ツモ"}`, draw: "流局", format: `${E.FORMATS[e.format]}への変更`, amend: `${e.seq}局目の立直${e.op === "riichi_add" ? "追加" : "解除"}の修正(${e.player})`, check: "点数確認", finish: "対局終了"})[e.type] || "操作";
 }
 function newGame(form) {
   const dup = Store.list().find((g) => g.start_op === form.op);        // 同じ開始操作(二重タップ・再送)では作らない
@@ -165,6 +165,7 @@ function gameView() {
       <button data-act="sheet-check">点数確認</button><button data-act="sheet-finish" ${s.finished ? "disabled" : ""}>対局終了</button></div>
     <button class="primary" data-act="sheet-memo" style="width:100%;margin-top:8px">メモを出力(コピー)</button>
     <h2>直近の局</h2><div class="list">${last || '<div class="sub">まだありません</div>'}</div>
+    <button data-act="sheet-hist" style="width:100%;margin-top:8px" ${s.hands.length ? "" : "disabled"}>局の履歴(全局を見る・立直を修正)</button>
     ${s.finished ? "" : '<button data-act="save-leave" style="width:100%;margin-top:8px">一時保存して一覧へ</button><p class="sub">入力は操作のたびに自動で保存されています。ここを押すと保存を確認して一覧へ戻ります(終了にはなりません。一覧から続きを再開できます)。</p>'}
     <p class="sub"><a href="#" data-act="to-home">対局一覧へ</a></p>`;
 }
@@ -185,7 +186,7 @@ function finishView(s) {
 
 // ---------------------------------------------------------------- シート
 function sheetView() {
-  return ({win: winSheet, draw: drawSheet, check: checkSheet, finish: finishSheet, fu: fuSheet, memo: memoSheet, backup: backupSheet, del: deleteSheet})[sheet.kind]();
+  return ({win: winSheet, draw: drawSheet, check: checkSheet, finish: finishSheet, fu: fuSheet, memo: memoSheet, backup: backupSheet, del: deleteSheet, hist: histSheet, histd: histDetailSheet, amend: amendSheet})[sheet.kind]();
 }
 const chipBtn = (a, v, label, on, extra = "") => `<button class="${on ? "sel" : ""}" data-act="${a}" data-v="${esc(v)}" ${extra}>${label}</button>`;
 const sErr = () => errBox(sheet.err);
@@ -291,6 +292,60 @@ function memoSheet() {
     <h2>バックアップ</h2><button data-act="copy-backup" style="width:100%">この対局の記録(復元用)をコピー</button>
     <div class="row sticky" style="margin-top:10px"><button data-act="close">閉じる</button></div>`;
 }
+// ---- 局の履歴(replay の hands[] をそのまま表示)と、過去局の立直の修正
+const handName = (h) => `${E.WIND_KANJI[h.round_wind]}${h.hand_no}局${h.honba ? h.honba + "本場" : ""}`;
+function resultText(h) {
+  if (h.outcome === "draw") return h.draw_kind === "nine_terminals" ? "九種九牌(流局)" : `荒牌流局(テンパイ: ${Object.keys(h.tenpai).filter((p) => h.tenpai[p]).map(esc).join("・") || "なし"})`;
+  const w = h.win;
+  return `${esc(w.winner)} ${w.win_type === "ron" ? "ロン(" + esc(w.deal_in) + "から)" : "ツモ"} ${w.yakuman ? "役満" : w.han + "翻" + (w.fu ? w.fu + "符" : "")}`;
+}
+function histSheet() {
+  const s = state, rows = s.hands.map((h) => `<button class="hrow" data-act="hist-open" data-v="${h.seq}">
+    <b>${handName(h)}</b>${h.amended ? ' <span class="tag">修正あり</span>' : ""} ${resultText(h)}<br>
+    <span class="sub">立直: ${h.riichi.length ? h.riichi.map(esc).join("→") : "なし"} / 点数移動: ${s.players.map((p) => esc(p) + sg(h.delta[p])).join(" ")}</span><br>
+    <span class="sub">局終了時: ${s.players.map((p) => esc(p) + " " + fmt(h.end_points[p])).join(" ")} / 供託 ${fmt(h.kyotaku_after)}</span></button>`).join("");
+  return `<h1>局の履歴</h1>${sErr()}<p class="sub">終わった局の一覧です。タップで詳細を見られます${s.finished ? "" : "。立直の入力漏れ・押し間違いは、詳細から修正できます"}。</p>
+    <div class="hlist">${rows}</div><div class="row sticky" style="margin-top:10px"><button data-act="close">閉じる</button></div>`;
+}
+function histDetailSheet() {
+  const s = state, h = s.hands[sheet.seq - 1];
+  if (!h) return `<h1>局の履歴</h1><div class="err">この局は見つかりません</div><div class="row sticky"><button data-act="hist-back">一覧へ</button></div>`;
+  const winner = h.win ? h.win.winner : null;
+  const rows = s.players.map((p, i) => {
+    const on = h.riichi.includes(p), op = on ? "riichi_remove" : "riichi_add";
+    if (s.finished) return "";
+    if (p === winner) return `<div class="arow"><span>${esc(p)}: ${on ? "立直済み" : "立直なし"}</span><span class="sub">和了者本人の立直は、役・裏ドラ・翻数と連動するため今回は修正できません</span></div>`;
+    return `<div class="arow"><span>${esc(p)}: ${on ? "立直済み" : "立直なし"}</span><button data-act="amend-ask" data-v="${op}:${i}">${on ? "立直を解除する" : "立直を追加する"}</button></div>`;
+  }).join("");
+  const history = s.amendments.filter((a) => a.seq === h.seq);
+  return `<h1>${handName(h)}の詳細</h1>${sErr()}
+    <div class="list"><div><b>結果</b> ${resultText(h)}</div>
+      <div><b>親</b> ${esc(h.dealer)} / <b>立直</b> ${h.riichi.length ? h.riichi.map(esc).join("→") : "なし"}${h.amended ? ' <span class="tag">修正あり</span>' : ""}</div>
+      <div><b>点数移動</b><br>${s.players.map((p) => esc(p) + " " + sg(h.delta[p])).join(" / ")}</div>
+      <div><b>局の開始時</b> ${s.players.map((p) => esc(p) + " " + fmt(h.start_points[p])).join(" / ")}<br><b>局の終了時</b> ${s.players.map((p) => esc(p) + " " + fmt(h.end_points[p])).join(" / ")}</div>
+      <div><b>供託</b> 開始時 ${fmt(h.kyotaku_before)} → 終了時 ${fmt(h.kyotaku_after)}</div></div>
+    ${history.length ? `<div class="sub" style="margin-top:6px">この局の修正: ${history.map((a) => `${esc(a.player)}の立直を${a.op === "riichi_add" ? "追加" : "解除"}`).join("、")}</div>` : ""}
+    <h2>立直の修正</h2>${s.finished ? '<div class="advice">終了済みの対局は修正できません。「取り消し」で再開してから修正してください。</div>' : `<p class="sub">この局の立直者を追加・解除します。確定の前に、修正前後の点数を確認できます(局の進み方が変わる修正はできません)。</p><div class="list">${rows}</div>`}
+    <div class="row sticky" style="margin-top:10px"><button data-act="hist-back">一覧へ</button><button data-act="close">閉じる</button></div>`;
+}
+function amendSheet() {
+  const pv = sheet.pv, t = pv.target, ev = sheet.ev, s = state;
+  const pl = (h) => s.players.map((p) => esc(p) + " " + fmt(h.end_points[p])).join(" / ");
+  return `<h1>修正の確認</h1>${sErr()}
+    <div class="advice"><b>まだ保存していません。</b>「確定する」を押すと保存されます(確定後も「取り消し」で戻せます)。</div>
+    <h2>変更内容</h2><div class="list"><div><b>${esc(t.label)}</b>: ${esc(ev.player)}の立直を<b>${ev.op === "riichi_add" ? "追加" : "解除"}</b><br>
+      <span class="sub">立直者 ${t.riichi_before.length ? t.riichi_before.map(esc).join("→") : "なし"} → ${t.riichi_after.length ? t.riichi_after.map(esc).join("→") : "なし"}</span></div></div>
+    <div class="pv" style="margin-top:8px">局進行(局順序・親・本場・和了/流局・連荘)は変わりません。</div>
+    <h2>今の持ち点・供託の変化</h2><div class="pv">${s.players.map((p) => { const d = pv.points[p]; return `<div class="l"><span>${esc(p)}</span><span>${fmt(d.before)} → <b>${fmt(d.after)}</b> ${d.after !== d.before ? `<span class="${d.after < d.before ? "neg" : ""}">(${sg(d.after - d.before)})</span>` : ""}</span></div>`; }).join("")}
+      <div class="l"><span>供託(場に出ている点棒)</span><span>${fmt(pv.pot.before)} → <b>${fmt(pv.pot.after)}</b></span></div></div>
+    <h2>局ごとの点数の変化</h2><div class="list">${pv.hands.length ? pv.hands.map((c) => `<div><b>${esc(c.label)}</b>(${c.seq}局目)<br>
+      <span class="sub">点数移動 前: ${s.players.map((p) => esc(p) + sg(c.before.delta[p])).join(" ")}<br>点数移動 後: ${s.players.map((p) => esc(p) + sg(c.after.delta[p])).join(" ")}<br>
+      局終了時 前: ${s.players.map((p) => esc(p) + " " + fmt(c.before.end_points[p])).join(" ")}<br>局終了時 後: ${s.players.map((p) => esc(p) + " " + fmt(c.after.end_points[p])).join(" ")}<br>
+      供託 ${fmt(c.before.kyotaku_after)} → ${fmt(c.after.kyotaku_after)}</span></div>`).join("") : "<div>変わる局はありません</div>"}</div>
+    ${pv.warnings.map((w) => `<div class="advice">${esc(w)}</div>`).join("")}
+    ${pv.checks.length ? `<div class="sub">点数確認の結果が変わるもの: ${pv.checks.map((c) => `${esc(c.label)}(${c.before_ok ? "一致" : "不一致"}→${c.after_ok ? "一致" : "不一致"})`).join("、")}</div>` : ""}
+    <div class="row sticky" style="margin-top:10px"><button data-act="amend-cancel">戻る(保存しない)</button><button class="primary" data-act="amend-do">確定する</button></div>`;
+}
 function deleteSheet() {
   const g = home.find((x) => x.id === sheet.id) || {players: [], label: ""};
   return `<h1>対局を削除</h1>${sErr()}<p class="sub">次の対局をこの端末から削除します。</p>
@@ -377,6 +432,23 @@ const H = {
     sheet = null; home = Store.list(); toast("対局を削除しました(元に戻せません)");
   },
   close: () => { sheet = null; },
+  "sheet-hist": () => { sheet = {kind: "hist"}; },
+  "hist-open": (v) => { sheet = {kind: "histd", seq: Number(v)}; },
+  "hist-back": () => { sheet = {kind: "hist"}; },
+  "amend-ask": (v) => {            // 修正の確認画面を作る(保存しない。修正後の全件再生・局進行の検査はここで行う)
+    const [op, i] = v.split(":"), seq = sheet.seq, player = state.players[Number(i)];
+    const ev = {type: "amend", seq, op, player};
+    try { sheet = {kind: "amend", ev, pv: E.amendPreview(doc.events, ev), seq}; }
+    catch (e) { if (!(e instanceof E.GameError)) throw e; sheet.err = e.message; }
+  },
+  "amend-cancel": () => { sheet = {kind: "histd", seq: sheet.seq}; },
+  "amend-do": () => {              // 確定。保存前にもう一度検証し、保存に失敗したら元のデータのまま
+    const ev = sheet.ev, seq = sheet.seq;
+    try { E.amendPreview(doc.events, ev); } catch (e) { if (!(e instanceof E.GameError)) throw e; sheet.err = e.message; return; }
+    const keep = sheet;
+    if (commit(ev)) { sheet = {kind: "histd", seq}; toast(`${seq}局目の立直を修正しました(間違えたら「取り消し」で戻せます)`); }
+    else { sheet = keep; if (!sheet.err) sheet.err = "保存に失敗したため修正していません。元の記録のままです"; }
+  },
   "sheet-win": (v) => { sheet = {kind: "win", w: {win_type: v, winner: null, deal_in: null, win_form: null, yaku: [], han: null, fu: null, yakuman: 0, dora: {omote: 0, ura: 0, aka: 0}, fu_detail: null, han_manual: false, fu_manual: false}}; refreshPreview(); },
   "w-winner": (v) => { sheet.w.winner = v; if (sheet.w.deal_in === v) sheet.w.deal_in = null; refreshPreview(); },
   "w-dealin": (v) => { sheet.w.deal_in = v; refreshPreview(); },

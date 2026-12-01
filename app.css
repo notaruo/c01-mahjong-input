@@ -63,3 +63,8 @@ input[type=date]{font:inherit;min-height:48px;width:100%;border-radius:12px;bord
 .gopen{flex:1 1 0;min-width:0;text-align:left}
 .gdel{flex:0 0 auto;min-width:64px;padding:8px 10px}
 .danger{border-color:var(--bad)}
+.hlist{display:flex;flex-direction:column;gap:8px}
+.hrow{text-align:left;width:100%;min-height:48px;padding:8px 12px;font-weight:400}
+.tag{font-size:12px;border-radius:8px;border:1px solid var(--main);padding:0 6px;color:var(--main)}
+.arow{display:flex;flex-direction:column;gap:6px}
+.arow button{width:100%}
