@@ -68,3 +68,8 @@ input[type=date]{font:inherit;min-height:48px;width:100%;border-radius:12px;bord
 .tag{font-size:12px;border-radius:8px;border:1px solid var(--main);padding:0 6px;color:var(--main)}
 .arow{display:flex;flex-direction:column;gap:6px}
 .arow button{width:100%}
+
+/* アプリの版の表示(操作の邪魔にならない小さな文字)。ホームは本文末尾の右下、ほかの画面は右上の余白(スクロールに合わせて動き、内容と重ならない)。 */
+.ver-home{margin:8px 0 0;text-align:right;font-size:11px;color:var(--sub)}
+#ver{position:absolute;top:4px;right:6px;font-size:10px;line-height:1;color:var(--sub);opacity:.7;pointer-events:none}
+main.withver{padding-top:20px}

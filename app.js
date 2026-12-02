@@ -2,6 +2,8 @@
 // 対局入力PWA(オフライン)。状態の正は「操作の列」で、端末の localStorage に保存する。通信は一切しない。
 // 5003の開発用プロトタイプ(サーバー保存)とは別物で、保存キーも別(c01pwa:)。
 const E = Engine;
+// 画面に表示するアプリの版(公開する機能の版)。sw.js のキャッシュ識別子(CACHE)とは別物で、ファイルだけ直して再配布するときは CACHE だけ上げ、機能の版を上げるときだけここを変える。
+const APP_VERSION = "v6";
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const fmt = (n) => (n < 0 ? "−" : "") + Math.abs(n).toLocaleString("ja-JP");
@@ -94,6 +96,7 @@ function render() {
   const view = sheet ? sheet.kind + (sheet.edit ? ":edit" : "") : "";
   if (view !== lastView && lastView !== "fu:edit" && (view === "amend" || view === "win:edit")) sh.scrollTop = 0;
   lastView = view;
+  $("#ver").textContent = APP_VERSION; $("#ver").hidden = screen === "home"; $("#app").classList.toggle("withver", screen !== "home");   // ホームでは本文の末尾(右下)、ほかの画面は右上の余白に出す
   banner();
 }
 const errBox = (e) => (e ? `<div class="err" role="alert">${esc(e)}</div>` : "");
@@ -112,7 +115,8 @@ function homeView() {
     <h2>通常戦の4人</h2><div class="row"><button data-act="to-settings">${family() ? esc(family().join(" / ")) + "(変更)" : "名前を設定する"}</button></div>
     <h2>バックアップ</h2><div class="row"><button data-act="sheet-backup">全対局をコピー/復元</button></div>
     <p class="status">保存先: この端末のブラウザ内(通信しません)。オフライン起動: ${esc(swStatus)}。${persisted === true ? "消去されにくい保存: 許可済み。" : persisted === false ? "消去されにくい保存: 未許可(ホーム画面に追加すると安定します)。" : ""}<br>
-    ブラウザのデータ消去・「履歴とWebサイトデータを消去」・長期間の未使用で記録が消えることがあります。対局が終わったら必ずメモをコピーしてください。</p>`;
+    ブラウザのデータ消去・「履歴とWebサイトデータを消去」・長期間の未使用で記録が消えることがあります。対局が終わったら必ずメモをコピーしてください。</p>
+    <p class="ver-home" aria-label="アプリの版">${APP_VERSION}</p>`;
 }
 
 function startView() {

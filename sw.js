@@ -1,7 +1,8 @@
 /* オフライン起動用 Service Worker。アプリ本体(HTML/JS/CSS/アイコン)を端末に保存し、通信なしで起動できるようにする。
  * 対局データ(操作履歴)はここではなく localStorage に保存する(アプリ更新・キャッシュ入れ替えでは消えない)。
  * 更新手順: ファイルを変えたら CACHE の版を上げる(古いキャッシュは activate で削除。localStorage は触らない)。 */
-const CACHE = "c01-pwa-v6";   // ファイルを変えたら必ず版を上げる
+// キャッシュ識別子。画面に表示するアプリの版(app.js の APP_VERSION)とは別物。ファイルを変えたら必ず変える(版は変えず -r2, -r3 と続ける)。
+const CACHE = "c01-pwa-v6-r2";
 const ASSETS = ["./", "./index.html", "./app.js", "./engine.js", "./app.css", "./manifest.webmanifest", "./icon-180.png", "./icon-192.png", "./icon-512.png"];
 
 self.addEventListener("install", (e) => {
