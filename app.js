@@ -185,10 +185,12 @@ function handRow(h) {
   return `<div><b>${lab}</b> ${r}${h.riichi.length ? `<br><span class="sub">立直: ${h.riichi.map(esc).join("→")}</span>` : ""}<br><span class="sub">${d}</span></div>`;
 }
 function finishView(s) {
+  // 順位はC01(成績閲覧)と同じ規則: 実際の最終点が同じ人は同率順位(席順では決めない)。並びだけ起家に近い順。順位点・ポイントは計算しない(表示用)
   const f = s.finish, order = [...s.players].sort((a, b) => f.observed[b] - f.observed[a] || s.players.indexOf(a) - s.players.indexOf(b));
-  return `<div class="list" style="margin:8px 0"><div><b>対局終了</b>(実際の最終点)</div>${order.map((p, i) => `<div>${i + 1}位 ${esc(p)} <b>${fmt(f.observed[p])}</b>${f.diff[p] ? ` <span class="neg">(計算値との差 ${sg(f.diff[p])})</span>` : ""}</div>`).join("")}
-    <div>${f.match ? "計算値と一致しました" : '<span class="neg">計算値と一致しません。C01で確認が必要です(メモには実際の値を出力します)</span>'}${f.verification.ok ? "" : '<br><span class="neg">点数検証: ' + f.verification.problems.map(esc).join(" / ") + "</span>"}${f.kyotaku ? `<br><span class="sub">供託 ${fmt(f.kyotaku)} 点は誰にも配分していません</span>` : ""}</div>
-    <div class="sub">間違えたら「取り消し」で再開できます。順位は表示用です。</div></div>`;
+  const rankOf = (p) => 1 + order.filter((q) => f.observed[q] > f.observed[p]).length, tied = (p) => order.filter((q) => f.observed[q] === f.observed[p]).length > 1;
+  return `<div class="list" style="margin:8px 0"><div><b>対局終了</b>(実際の最終点)</div>${order.map((p) => `<div>${rankOf(p)}位${tied(p) ? "(同率)" : ""} ${esc(p)} <b>${fmt(f.observed[p])}</b>${f.diff[p] ? ` <span class="neg">(計算値との差 ${sg(f.diff[p])})</span>` : ""}</div>`).join("")}
+    <div>${f.match ? "計算値と一致しました" : '<span class="neg">計算値と一致しません。C01で確認が必要です(メモには実際の値を出力します)</span>'}${f.verification.ok ? "" : '<br><span class="neg">点数検証: ' + f.verification.problems.map(esc).join(" / ") + "</span>"}${f.kyotaku ? `<br><span class="sub">供託 ${fmt(f.kyotaku)} 点は最終点には加算していません(成績計算ではC01側でトップ者に加算します)</span>` : ""}</div>
+    <div class="sub">間違えたら「取り消し」で再開できます。順位は表示用です(同点は同率。順位点・ポイントはC01で計算します)。</div></div>`;
 }
 
 // ---------------------------------------------------------------- シート
