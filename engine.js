@@ -288,11 +288,51 @@ function winMoves(s, w) {
   return {mv, r};
 }
 
+// ---- ダブロン(同じ放銃者への2人和了。C01の確定仕様): 操作 win に任意の extra_wins(2人目の和了1件)を持たせる。
+//   extra_wins が無い操作(v6までの保存データ)は従来どおり1人和了。放銃者・ロンは2人共通。三家和(3人)は未対応。
+//   点数: 放銃者が両和了者へそれぞれ支払う(本場は各和了者に300点×本場)。立直棒・供託は和了者2人で折半(ダブロン後の供託は0)。
+//   親が和了者に含まれれば連荘(本場+1)、含まれなければ親流れ(本場0)。
+const extraWinsOf = (ev) => {
+  const x = ev.extra_wins;
+  if (x === undefined || x === null) return [];
+  if (!Array.isArray(x)) fail("ダブロンの指定が不正です");
+  if (x.length > 1) fail("三家和(3人和了)は未対応です。ダブロンは2人までです");
+  return x;
+};
+// 1件または2件の和了を検証して返す。{wins: [正規化した和了...], warnings: [...]}(2件のときの警告は和了者名つき)
+function normalizeWins(s, ev) {
+  const extra = extraWinsOf(ev), first = normalizeWin(s, ev);
+  if (!extra.length) return {wins: [first.win], warnings: first.warnings};
+  if (ev.win_type !== "ron") fail("ダブロンはロンのときだけです");
+  const x = extra[0];
+  if (!x || typeof x !== "object" || Array.isArray(x)) fail("2人目の和了内容が不正です");
+  if (x.winner === first.win.winner) fail("2人の和了者が同じです");
+  const second = normalizeWin(s, Object.assign({}, x, {type: "win", win_type: "ron", deal_in: first.win.deal_in}));
+  return {wins: [first.win, second.win],
+    warnings: first.warnings.map((m) => `${first.win.winner}: ${m}`).concat(second.warnings.map((m) => `${second.win.winner}: ${m}`))};
+}
+// 和了ごとの点数(本場込み・供託を含まない)と、局全体の点棒の移動(供託の配分を含まない)
+function winsMoves(s, wins) {
+  const parts = wins.map((w) => Object.assign({win: w}, winMoves(s, w))), mv = {};
+  s.players.forEach((p) => { mv[p] = parts.reduce((a, x) => a + x.mv[p], 0); });
+  return {parts, mv};
+}
+// 立直棒・供託 pot を和了者で分ける(1人なら全額、2人なら折半)。100点単位で割り切れないときは推測で配らず拒否する
+function potShares(pot, n) {
+  if (n === 1) return [pot];
+  if (pot % (n * 100) !== 0) fail(`供託${pot}点を${n}人で均等に分けられません`);
+  return Array.from({length: n}, () => pot / n);
+}
+
 function previewWin(s, ev) {
   requireOpen(s);
-  const {win, warnings} = normalizeWin(s, ev), {mv, r} = winMoves(s, win);
-  return {win, moves: mv, kyotaku_won: s.kyotaku + RIICHI_STICK * s.riichi.length, payments: r.payments, base_points: r.base_points,
-    level: r.level_label, warnings, han_suggest: suggestHan(win.yaku, win.win_form, win.dora)};
+  const {wins, warnings} = normalizeWins(s, ev), {parts, mv} = winsMoves(s, wins);
+  const pot = s.kyotaku + RIICHI_STICK * s.riichi.length, shares = potShares(pot, wins.length), share = {};
+  wins.forEach((w, i) => { share[w.winner] = shares[i]; });
+  const out = parts.map((x, i) => ({win: x.win, payments: x.r.payments, base_points: x.r.base_points, level: x.r.level_label, kyotaku_share: shares[i],
+    han_suggest: suggestHan(x.win.yaku, x.win.win_form, x.win.dora)}));
+  const f = out[0];
+  return {win: f.win, wins: out, moves: mv, share, kyotaku_won: pot, payments: f.payments, base_points: f.base_points, level: f.level, warnings, han_suggest: f.han_suggest};
 }
 
 function drawMoves(s, ev) {
@@ -367,11 +407,14 @@ function applyEvent(s, ev) {
     s.riichi.splice(s.riichi.indexOf(p), 1); s.points[p] += RIICHI_STICK;
   } else if (t === "win") {
     requireOpen(s);
-    const {win, warnings} = normalizeWin(s, ev), {mv, r} = winMoves(s, win);
-    const pot = s.kyotaku + RIICHI_STICK * s.riichi.length, delta = Object.assign({}, mv);
-    delta[win.winner] += pot;
+    const {wins, warnings} = normalizeWins(s, ev), {parts, mv} = winsMoves(s, wins);
+    const pot = s.kyotaku + RIICHI_STICK * s.riichi.length, shares = potShares(pot, wins.length), delta = Object.assign({}, mv);
+    wins.forEach((w, i) => { delta[w.winner] += shares[i]; });
     for (const p of s.riichi) { s.points[p] += RIICHI_STICK; delta[p] -= RIICHI_STICK; }
-    endHand(s, {outcome: win.win_type, win, base_points: r.base_points, payments: r.payments, level: r.level, kyotaku_won: pot, warnings}, delta, win.winner === s.dealer, 0);
+    // win/payments/level は先頭の和了(従来の形のまま)。2人目は extra に持つ。親が和了者に含まれれば連荘
+    const r = parts[0].r, extra = parts.slice(1).map((x) => ({win: x.win, base_points: x.r.base_points, payments: x.r.payments, level: x.r.level}));
+    endHand(s, {outcome: wins[0].win_type, win: wins[0], extra, base_points: r.base_points, payments: r.payments, level: r.level, kyotaku_won: pot, kyotaku_shares: shares, warnings},
+      delta, wins.some((w) => w.winner === s.dealer), 0);
   } else if (t === "draw") {
     requireOpen(s);
     const {kind, mv, tenpai} = drawMoves(s, ev), pot = s.kyotaku + RIICHI_STICK * s.riichi.length, delta = Object.assign({}, mv);
@@ -405,6 +448,7 @@ function applyEvent(s, ev) {
 // ---- 過去局の修正(amend)。操作列は書き換えず、末尾に修正を追記する。
 //   riichi_add / riichi_remove: 第seq局の(和了者以外の)立直を追加/解除
 //   win_edit: 第seq局の和了内容(EDIT_KEYS だけ)を差し替える。和了者本人の立直は win_form(立直かどうか)に合わせて同時に付け外しする
+//             ダブロンの局は extra(2人目の和了内容1件)も指定する(和了者・放銃者・ダブロンかどうかは変えられない)
 // replay() が、対象局の和了/流局の直前にその修正を差し込んでから通常どおり再生する(以降の持ち点・供託は自動で再計算される)。
 const AMEND_OPS = ["riichi_add", "riichi_remove", "win_edit"];
 const EDIT_KEYS = ["win_form", "yaku", "han", "fu", "yakuman", "dora", "fu_detail"];     // 和了者・放銃者・ロン/ツモは含めない
@@ -424,7 +468,13 @@ function collectAmends(events) {                  // 修正の形・対象局・
       if (fin) fail("終了済みの対局は修正できません(取り消して再開してから修正してください)");
       if (!AMEND_OPS.includes(e.op)) fail(`未知の修正です: ${e.op}`);
       if (!isInt(e.seq) || e.seq < 1 || e.seq > ended) fail("存在しない局は修正できません");
-      if (e.op === "win_edit") checkEditShape(e.win);
+      if (e.op === "win_edit") {
+        checkEditShape(e.win);
+        if (e.extra !== undefined) {                       // ダブロンの局: 2人目の和了内容(和了者は含めない)
+          if (!Array.isArray(e.extra) || e.extra.length > 1) fail("和了内容の指定が不正です");
+          e.extra.forEach(checkEditShape);
+        }
+      }
       (by[e.seq] = by[e.seq] || []).push(e);
     }
   }
@@ -448,17 +498,25 @@ function applyAmends(s, list, endEv) {
     const seq = s.hands.length + 1;
     if (a.op === "win_edit") {
       if (end.type !== "win") fail("流局の局は和了内容を修正できません");
-      const p = end.winner;
-      if (!s.players.includes(p)) fail("和了者を選んでください");
-      const on = s.riichi.includes(p), want = a.win.win_form === "riichi";
-      if (on !== want) amendRiichi(s, p, want);
-      end = Object.assign({type: "win", win_type: end.win_type, winner: p, deal_in: end.deal_in === undefined ? null : end.deal_in}, a.win);
-      winMoves(s, normalizeWin(s, end).win);                      // 途中の修正も、それぞれ既存の入力規則・点数計算を満たすこと
-      s.amendments.push({seq, op: a.op, player: p, riichi: on === want ? null : want ? "add" : "remove"});
+      const xs = extraWinsOf(end), ex = a.extra === undefined ? [] : a.extra;
+      if (ex.length !== xs.length) fail(xs.length ? "ダブロンの局は、2人分の和了内容を指定してください" : "この局はダブロンではありません(2人目の和了内容は指定できません)");
+      const ps = [end.winner].concat(xs.map((x) => x.winner)), edits = [a.win].concat(ex);
+      if (!ps.every((p) => s.players.includes(p))) fail("和了者を選んでください");
+      const flips = ps.map((p, i) => {                          // 和了者それぞれの立直を、和了形態(立直かどうか)に合わせて付け外しする
+        const on = s.riichi.includes(p), want = edits[i].win_form === "riichi";
+        if (on !== want) amendRiichi(s, p, want);
+        return on === want ? null : want ? "add" : "remove";
+      });
+      end = Object.assign({type: "win", win_type: end.win_type, winner: ps[0], deal_in: end.deal_in === undefined ? null : end.deal_in}, a.win);
+      if (xs.length) end.extra_wins = xs.map((x, i) => Object.assign({winner: x.winner}, ex[i]));
+      winsMoves(s, normalizeWins(s, end).wins);                 // 途中の修正も、それぞれ既存の入力規則・点数計算を満たすこと
+      const rec = {seq, op: a.op, player: ps[0], riichi: flips[0]};
+      if (xs.length) rec.extra = [{player: ps[1], riichi: flips[1]}];
+      s.amendments.push(rec);
     } else {
       const p = a.player;
       if (!s.players.includes(p)) fail("立直者が不正です");
-      if (end.type === "win" && end.winner === p) fail("和了者本人の立直は、役・裏ドラ・翻数と連動するため「和了内容を修正」で変更してください");
+      if (end.type === "win" && [end.winner].concat(extraWinsOf(end).map((x) => x.winner)).includes(p)) fail("和了者本人の立直は、役・裏ドラ・翻数と連動するため「和了内容を修正」で変更してください");
       amendRiichi(s, p, a.op === "riichi_add");
       s.amendments.push({seq, op: a.op, player: p});
     }
@@ -491,16 +549,17 @@ function winEditContext(events, seq) {
   const h = full.hands[seq - 1];
   if (!h) fail("存在しない局は修正できません");
   if (!h.win) fail("流局の局は和了内容を修正できません");
-  return {state: replay(events, seq), win: h.win};
+  return {state: replay(events, seq), win: h.win, extra: (h.extra || []).map((x) => x.win)};
 }
 // 和了内容の同一性(役の並び順は区別しない)
-const winKey = (h) => h.win ? JSON.stringify([h.win.win_form, h.win.yaku.slice().sort(), h.win.han, h.win.fu, h.win.yakuman, h.win.dora, h.win.fu_detail, h.riichi.includes(h.win.winner)]) : "";
+const oneWinKey = (w, riichi) => JSON.stringify([w.win_form, w.yaku.slice().sort(), w.han, w.fu, w.yakuman, w.dora, w.fu_detail, riichi]);
+const winKey = (h) => h.win ? [h.win].concat((h.extra || []).map((x) => x.win)).map((w) => oneWinKey(w, h.riichi.includes(w.winner))).join("|") : "";
 
 // 局進行の指紋: 後続局の同一性(局順序・親・本場・和了/流局・連荘・和了者・放銃者)。点数や供託は含めない
 function flowFingerprint(s) {
   return JSON.stringify({
     hands: s.hands.map((h) => [h.seq, h.round_wind, h.hand_no, h.honba, h.dealer, h.outcome, h.renchan,
-      h.outcome === "draw" ? [h.draw_kind, h.tenpai] : [h.win.winner, h.win.win_type, h.win.deal_in]]),
+      h.outcome === "draw" ? [h.draw_kind, h.tenpai] : [h.win.winner, h.win.win_type, h.win.deal_in].concat(h.extra && h.extra.length ? [h.extra.map((x) => x.win.winner)] : [])]),     // ダブロンの2人目は、ある局だけ末尾に加える(単独和了は従来の形)
     now: [s.round_wind, s.hand_no, s.honba, s.dealer, s.format, s.finished]});
 }
 const handName = (h) => `${WIND_KANJI[h.round_wind]}${h.hand_no}局${h.honba ? h.honba + "本場" : ""}`;
@@ -516,10 +575,12 @@ function amendPreview(events, ev) {
   const h0 = before.hands[ev.seq - 1], h1 = after.hands[ev.seq - 1], hands = [];
   if (ev.op === "win_edit") {
     const same = (k) => h0.win[k] === h1.win[k];
-    if (!["winner", "win_type", "deal_in"].every(same)) fail("和了者・放銃者・ロン/ツモは変更できません");
+    const e0 = h0.extra || [], e1 = h1.extra || [];
+    if (!["winner", "win_type", "deal_in"].every(same) || e0.length !== e1.length || e0.some((x, i) => x.win.winner !== e1[i].win.winner)) fail("和了者・放銃者・ロン/ツモは変更できません");
     if (winKey(h0) === winKey(h1)) fail("変更がありません");
   }
-  const detail = (h) => h.win ? {win: h.win, payments: h.payments, level: h.level, kyotaku_won: h.kyotaku_won, warnings: h.warnings} : null;
+  const detail = (h) => h.win ? {win: h.win, payments: h.payments, level: h.level, kyotaku_won: h.kyotaku_won, warnings: h.warnings,
+    extra: (h.extra || []).map((x) => ({win: x.win, payments: x.payments, level: x.level})), kyotaku_shares: h.kyotaku_shares || [h.kyotaku_won]} : null;
   for (let i = ev.seq - 1; i < after.hands.length; i++) {
     const a = before.hands[i], b = after.hands[i];
     if (JSON.stringify([a.end_points, a.delta, a.kyotaku_after, a.riichi]) !== JSON.stringify([b.end_points, b.delta, b.kyotaku_after, b.riichi]))
@@ -578,18 +639,20 @@ function handBlock(h) {
     }
     return L;
   }
-  const w = h.win;
-  L.push(`和了${SP}${w.winner}${w.win_type === "ron" ? "ロン" + w.deal_in + "から" : "ツモ"}`);
-  const toks = w.yaku.map(fmtYaku);
-  if (w.dora.omote) toks.push(`表${w.dora.omote}`);
-  if (w.dora.ura) toks.push(`裏${w.dora.ura}`);
-  if (w.dora.aka) toks.push(`赤${w.dora.aka}`);
-  if (toks.length) L.push(toks.join(" "));
-  L.push(`飜符：` + (w.yakuman ? (w.yakuman > 1 ? `${w.yakuman}倍役満` : "役満") : `${w.han}翻` + (w.fu ? `${w.fu}符` : "")));
-  const pay = h.payments;
-  if (w.win_type === "ron") L.push(String(pay.ron));
-  else if (w.winner === h.dealer) L.push(`${pay.each}all`);
-  else L.push(`${pay.dealer}/${pay.child}`);
+  // 和了ごとに「和了」の見出しを付けて並べる(ダブロンは2件。点数は各和了者への支払額=本場込み・供託を含まない)
+  const wins = [{w: h.win, pay: h.payments}].concat((h.extra || []).map((x) => ({w: x.win, pay: x.payments})));
+  for (const {w, pay} of wins) {
+    L.push(`和了${SP}${w.winner}${w.win_type === "ron" ? "ロン" + w.deal_in + "から" : "ツモ"}`);
+    const toks = w.yaku.map(fmtYaku);
+    if (w.dora.omote) toks.push(`表${w.dora.omote}`);
+    if (w.dora.ura) toks.push(`裏${w.dora.ura}`);
+    if (w.dora.aka) toks.push(`赤${w.dora.aka}`);
+    if (toks.length) L.push(toks.join(" "));
+    L.push(`飜符：` + (w.yakuman ? (w.yakuman > 1 ? `${w.yakuman}倍役満` : "役満") : `${w.han}翻` + (w.fu ? `${w.fu}符` : "")));
+    if (w.win_type === "ron") L.push(String(pay.ron));
+    else if (w.winner === h.dealer) L.push(`${pay.each}all`);
+    else L.push(`${pay.dealer}/${pay.child}`);
+  }
   return L;
 }
 
@@ -639,6 +702,7 @@ function extData(s, meta) {
     hands: s.hands.map((h) => ({seq: h.seq, label: `${WIND_KANJI[h.round_wind]}${h.hand_no}局${h.honba ? h.honba + "本場" : ""}`, dealer: h.dealer,
       riichi_order: h.riichi, outcome: h.outcome,
       win: h.win ? {win_form: h.win.win_form, han: h.win.han, fu: h.win.fu, yakuman: h.win.yakuman, fu_detail: h.win.fu_detail, dora: h.win.dora} : null,
+      ...(h.extra && h.extra.length ? {extra_wins: h.extra.map((x) => ({winner: x.win.winner, win_form: x.win.win_form, han: x.win.han, fu: x.win.fu, yakuman: x.win.yakuman, fu_detail: x.win.fu_detail, dora: x.win.dora}))} : {}),
       draw_kind: h.draw_kind || null, kyotaku_before: h.kyotaku_before, kyotaku_after: h.kyotaku_after, start_points: h.start_points, end_points: h.end_points}))};
 }
 

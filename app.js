@@ -3,7 +3,7 @@
 // 5003の開発用プロトタイプ(サーバー保存)とは別物で、保存キーも別(c01pwa:)。
 const E = Engine;
 // 画面に表示するアプリの版(公開する機能の版)。sw.js のキャッシュ識別子(CACHE)とは別物で、ファイルだけ直して再配布するときは CACHE だけ上げ、機能の版を上げるときだけここを変える。
-const APP_VERSION = "v6";
+const APP_VERSION = "v7";
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const fmt = (n) => (n < 0 ? "−" : "") + Math.abs(n).toLocaleString("ja-JP");
@@ -75,7 +75,7 @@ function undo() {
   toast(`取り消しました(${describe(removed)})`);
 }
 function describe(e) {
-  return ({riichi: `${e.player}の立直`, riichi_cancel: `${e.player}の立直解除`, win: `${e.winner}の${e.win_type === "ron" ? "ロン" : "ツモ"}`, draw: "流局", format: `${E.FORMATS[e.format]}への変更`, amend: e.op === "win_edit" ? `${e.seq}局目の和了内容の修正` : `${e.seq}局目の立直${e.op === "riichi_add" ? "追加" : "解除"}の修正(${e.player})`, check: "点数確認", finish: "対局終了"})[e.type] || "操作";
+  return ({riichi: `${e.player}の立直`, riichi_cancel: `${e.player}の立直解除`, win: e.extra_wins && e.extra_wins.length ? `${e.winner}・${e.extra_wins[0].winner}のダブロン` : `${e.winner}の${e.win_type === "ron" ? "ロン" : "ツモ"}`, draw: "流局", format: `${E.FORMATS[e.format]}への変更`, amend: e.op === "win_edit" ? `${e.seq}局目の和了内容の修正` : `${e.seq}局目の立直${e.op === "riichi_add" ? "追加" : "解除"}の修正(${e.player})`, check: "点数確認", finish: "対局終了"})[e.type] || "操作";
 }
 function newGame(form) {
   const dup = Store.list().find((g) => g.start_op === form.op);        // 同じ開始操作(二重タップ・再送)では作らない
@@ -180,6 +180,7 @@ function handRow(h) {
   const lab = `${E.WIND_KANJI[h.round_wind]}${h.hand_no}局${h.honba ? h.honba + "本場" : ""}`;
   let r;
   if (h.outcome === "draw") r = h.draw_kind === "nine_terminals" ? "九種九牌" : "荒牌流局";
+  else if (h.extra && h.extra.length) r = `ダブロン(${esc(h.win.deal_in)}から) ` + [h.win].concat(h.extra.map((x) => x.win)).map((w) => `${esc(w.winner)} ${w.yakuman ? "役満" : w.han + "翻" + (w.fu ? w.fu + "符" : "")} ${esc(E.WIN_FORMS[w.win_form])}`).join(" / ");
   else { const w = h.win; r = `${esc(w.winner)} ${w.win_type === "ron" ? "ロン(" + esc(w.deal_in) + ")" : "ツモ"} ${w.yakuman ? "役満" : w.han + "翻" + (w.fu ? w.fu + "符" : "")} ${esc(E.WIN_FORMS[w.win_form])}`; }
   const d = Object.entries(h.delta).map(([p, v]) => `${esc(p)}${sg(v)}`).join(" ");
   return `<div><b>${lab}</b> ${r}${h.riichi.length ? `<br><span class="sub">立直: ${h.riichi.map(esc).join("→")}</span>` : ""}<br><span class="sub">${d}</span></div>`;
@@ -200,12 +201,17 @@ function sheetView() {
 const chipBtn = (a, v, label, on, extra = "") => `<button class="${on ? "sel" : ""}" data-act="${a}" data-v="${esc(v)}" ${extra}>${label}</button>`;
 const sErr = () => errBox(sheet.err);
 const COMMON_YAKU = ["門前清自摸和", "一発", "平和", "断么九", "一盃口", "白", "発", "中", "東", "南", "西", "北", "七対子", "三色同順", "一気通貫", "対々和", "混一色", "清一色"];
-// 和了入力画面が基準にする状態。通常は現在の局。過去局の修正では「対象局の和了直前」の状態に、選んだ和了者の立直の有無を反映したもの
+// 和了入力: 1人目は sheet.w、ダブロンの2人目は sheet.w2(sheet.dbl がオンのときだけ使う。オフにしても入力値は保持し、送信はしない)。
+// 押したボタンの data-k(0/1)が、操作対象(1人目/2人目)。ダブロンでなければ常に1人目。
+const activeWs = () => (sheet.dbl && sheet.w2 ? [sheet.w, sheet.w2] : [sheet.w]);
+const cw = () => (sheet.k === 1 && sheet.dbl && sheet.w2 ? sheet.w2 : sheet.w);
+const blankW = (type) => ({win_type: type, winner: null, deal_in: null, win_form: null, yaku: [], han: null, fu: null, yakuman: 0, dora: {omote: 0, ura: 0, aka: 0}, fu_detail: null, han_manual: false, fu_manual: false});
+// 和了入力画面が基準にする状態。通常は現在の局。過去局の修正では「対象局の和了直前」の状態に、選んだ和了者(ダブロンは2人)の立直の有無を反映したもの
 function wState() {
   if (!sheet || !sheet.edit) return state;
-  const {base, riichi} = sheet.edit, p = sheet.w.winner, others = base.riichi.filter((x) => x !== p);
-  const had = base.riichi.includes(p);
-  return Object.assign({}, base, {riichi: riichi ? (had ? base.riichi : others.concat([p])) : others});
+  const {base, rs} = sheet.edit; let r = base.riichi.slice();
+  activeWs().forEach((w, i) => { if (!w.winner) return; if (rs[i]) { if (!r.includes(w.winner)) r.push(w.winner); } else r = r.filter((x) => x !== w.winner); });
+  return Object.assign({}, base, {riichi: r});
 }
 // この和了(ロン/ツモ・和了形態・和了者)で選べる役か。風牌は、和了者の場風・自風だけ(和了者が未選択のあいだは全部)
 function yakuOk(n, w) {
@@ -217,73 +223,94 @@ function yakuOk(n, w) {
   return true;
 }
 const yakuLabel = (n, w) => { const k = E.YAKU[n].wind && w.winner ? E.windKind(wState(), w.winner, n) : null; return esc(n) + (k ? `(${{round: "場", seat: "自", double: "連"}[k]})` : ""); };
-// 和了入力の自動項目(立直形態・裏ドラ・選べない役の除去・翻数・符)を現在の入力に合わせる。手動で選んだ翻数・符は上書きしない。
-function syncAuto() {
-  const w = sheet.w, s = wState(), riichi = !!w.winner && s.riichi.includes(w.winner);
+// 和了入力の自動項目(立直形態・裏ドラ・選べない役の除去・翻数・符)を、和了者1人分の現在の入力に合わせる。手動で選んだ翻数・符は上書きしない。
+function syncAuto(w) {
+  const s = wState(), riichi = !!w.winner && s.riichi.includes(w.winner);
   if (riichi) w.win_form = "riichi"; else if (w.win_form === "riichi") w.win_form = null;
   if (!riichi) w.dora.ura = 0;
   w.yaku = w.yaku.filter((n) => yakuOk(n, w));
-  const ah = sheet.ah = E.autoHan(s, w);
+  const ah = w.ah = E.autoHan(s, w);
   if (!w.han_manual) {
     if (ah.status === "yakuman") { w.yakuman = 1; w.han = null; } else { w.yakuman = 0; w.han = ah.status === "ok" ? ah.han : null; }
   }
-  const af = sheet.af = E.autoFu(w);
+  const af = w.af = E.autoFu(w);
   if (!w.fu_manual) {
     if (af) { w.fu = af.fu; w.fu_detail = {items: af.items, raw: af.raw, input: {auto: af.auto}}; } else { w.fu = null; w.fu_detail = null; }
   }
 }
 
-function winSheet() {
-  const s = wState(), w = sheet.w, ah = sheet.ah, af = sheet.af, ed = sheet.edit;
+// 和了者1人分の入力欄(和了形態・役・ドラ・翻数・符)。k=0/1 は押したボタンから対象を決める data-k
+function winFields(w, k) {
+  const s = wState(), ah = w.ah, af = w.af, ed = sheet.edit, ron = w.win_type === "ron";
   const riichi = w.winner && s.riichi.includes(w.winner);
-  const ron = w.win_type === "ron";
-  let h;
-  if (ed) h = editHead();
-  else {
-    h = `<h1>${ron ? "ロン" : "ツモ"}</h1>${sErr()}<h2>和了者</h2><div class="chips">${s.players.map((p) => chipBtn("w-winner", p, esc(p), w.winner === p)).join("")}</div>`;
-    if (ron) h += `<h2>放銃者</h2><div class="chips">${s.players.filter((p) => p !== w.winner).map((p) => chipBtn("w-dealin", p, esc(p), w.deal_in === p)).join("")}</div>`;
-  }
-  h += `<h2>和了形態</h2><div class="chips">${riichi ? chipBtn("noop", "", "立直(自動)", true) : ["dama", "open"].map((f) => chipBtn("w-form", f, E.WIN_FORMS[f], w.win_form === f)).join("")}</div>`;
+  const cb = (a, v, label, on, extra = "") => chipBtn(a, v, label, on, `data-k="${k}" ${extra}`);
+  let h = `<h2>和了形態</h2><div class="chips">${riichi ? chipBtn("noop", "", "立直(自動)", true) : ["dama", "open"].map((f) => cb("w-form", f, E.WIN_FORMS[f], w.win_form === f)).join("")}</div>`;
   // 修正では、選択中の役は折りたたんでいても必ず表示する(外せるように)
-  const names = sheet.moreYaku ? E.YAKU_ROWS.map((r) => r[0]) : ed ? COMMON_YAKU.concat(w.yaku.filter((n) => !COMMON_YAKU.includes(n))) : COMMON_YAKU;
-  h += `<h2>役</h2><div class="chips">${names.filter((n) => yakuOk(n, w)).filter((n) => n !== "立直").map((n) => chipBtn("w-yaku", n, yakuLabel(n, w), w.yaku.includes(n))).join("")}
-    <button data-act="w-more">${sheet.moreYaku ? "よく使う役だけ" : "その他の役…"}</button></div>`;
-  const stp = (key, label, max) => `<div class="dora-row"><span class="dora-label">${label}</span><button data-act="w-dora" data-v="${key}:-1" aria-label="${label}を1枚減らす" ${w.dora[key] <= 0 ? "disabled" : ""}>−</button><b aria-label="${label} ${w.dora[key]}枚">${w.dora[key]}</b><button data-act="w-dora" data-v="${key}:1" aria-label="${label}を1枚増やす" ${w.dora[key] >= max ? "disabled" : ""}>＋</button></div>`;
+  const names = w.moreYaku ? E.YAKU_ROWS.map((r) => r[0]) : ed ? COMMON_YAKU.concat(w.yaku.filter((n) => !COMMON_YAKU.includes(n))) : COMMON_YAKU;
+  h += `<h2>役</h2><div class="chips">${names.filter((n) => yakuOk(n, w)).filter((n) => n !== "立直").map((n) => cb("w-yaku", n, yakuLabel(n, w), w.yaku.includes(n))).join("")}
+    <button data-act="w-more" data-k="${k}">${w.moreYaku ? "よく使う役だけ" : "その他の役…"}</button></div>`;
+  const stp = (key, label, max) => `<div class="dora-row"><span class="dora-label">${label}</span><button data-act="w-dora" data-k="${k}" data-v="${key}:-1" aria-label="${label}を1枚減らす" ${w.dora[key] <= 0 ? "disabled" : ""}>−</button><b aria-label="${label} ${w.dora[key]}枚">${w.dora[key]}</b><button data-act="w-dora" data-k="${k}" data-v="${key}:1" aria-label="${label}を1枚増やす" ${w.dora[key] >= max ? "disabled" : ""}>＋</button></div>`;
   h += `<h2>ドラ</h2><div class="dora">${stp("omote", "表ドラ", 20)}${riichi ? stp("ura", "裏ドラ", 20) : ""}${stp("aka", "赤ドラ", 3)}</div>
     <p class="sub">槓ドラは表ドラ、槓裏ドラは裏ドラに含めます。裏ドラは立直和了のときだけです。</p>`;
   const autoLine = ah.status === "ok" ? `自動計算: 役${ah.yaku_han}翻 + ドラ${ah.dora_han}翻 = ${ah.han}翻` : ah.status === "yakuman" ? `自動計算: ${ah.note}` : ah.note;
-  h += `<h2>翻数${w.han_manual ? ' <span class="sub">(手動)</span>' : ""}</h2><div class="sub" style="margin-bottom:6px">${esc(autoLine)}</div><div class="chips">${chipBtn("w-han-auto", "", "自動", !w.han_manual)}${[...Array(13)].map((_, i) => i + 1).map((n) => chipBtn("w-han", n, n === 13 ? "13+" : n, !w.yakuman && (n === 13 ? w.han >= 13 : w.han === n))).join("")}${chipBtn("w-yakuman", "1", "役満", w.yakuman > 0)}</div>`;
+  h += `<h2>翻数${w.han_manual ? ' <span class="sub">(手動)</span>' : ""}</h2><div class="sub" style="margin-bottom:6px">${esc(autoLine)}</div><div class="chips">${cb("w-han-auto", "", "自動", !w.han_manual)}${[...Array(13)].map((_, i) => i + 1).map((n) => cb("w-han", n, n === 13 ? "13+" : n, !w.yakuman && (n === 13 ? w.han >= 13 : w.han === n))).join("")}${cb("w-yakuman", "1", "役満", w.yakuman > 0)}</div>`;
   if (!w.yakuman && w.han && w.han < 5) {
     const others = E.VALID_FU.filter((f) => f !== 30 && f !== 40 && !(ron && f === 20));
-    const forced = w.fu && ![30, 40].includes(w.fu), more = sheet.fuMore || forced;
+    const forced = w.fu && ![30, 40].includes(w.fu), more = w.fuMore || forced;
     h += `<h2>符${w.fu_manual ? ' <span class="sub">(手動)</span>' : af ? ` <span class="sub">(自動: ${esc(af.label)})</span>` : ""}</h2>
-      <div class="row fu-main">${[30, 40].map((f) => chipBtn("w-fu", f, f + "符", w.fu === f)).join("")}</div>
-      <div class="chips" style="margin-top:8px">${forced ? "" : chipBtn("fu-more", "", more ? "その他を隠す" : "その他の符…", false)}<button data-act="fu-open">符計算…</button>${af && w.fu_manual ? chipBtn("w-fu-auto", "", "自動に戻す", false) : ""}</div>
-      ${more ? `<div class="chips" style="margin-top:8px">${others.map((f) => chipBtn("w-fu", f, f, w.fu === f)).join("")}</div>` : ""}
+      <div class="row fu-main">${[30, 40].map((f) => cb("w-fu", f, f + "符", w.fu === f)).join("")}</div>
+      <div class="chips" style="margin-top:8px">${forced ? "" : cb("fu-more", "", more ? "その他を隠す" : "その他の符…", false)}<button data-act="fu-open" data-k="${k}">符計算…</button>${af && w.fu_manual ? cb("w-fu-auto", "", "自動に戻す", false) : ""}</div>
+      ${more ? `<div class="chips" style="margin-top:8px">${others.map((f) => cb("w-fu", f, f, w.fu === f)).join("")}</div>` : ""}
       ${w.fu_detail && w.fu_detail.input && w.fu_detail.input.auto === undefined ? `<p class="sub">符計算の内訳: ${w.fu_detail.items.map((i) => esc(i[0]) + i[1]).join("・")}</p>` : ""}`;
   } else if (w.yakuman || (w.han && w.han >= 5)) h += `<p class="sub">${w.yakuman ? "役満" : "5翻以上"}は符の入力は不要です(符によって点数が変わりません)。</p>`;
+  return h;
+}
+
+function winSheet() {
+  const ed = sheet.edit, w = sheet.w, ron = w.win_type === "ron", dbl = !!sheet.dbl, ws = activeWs();
+  let h;
+  if (ed) h = editHead();
+  else {
+    const s = state, w2 = dbl ? sheet.w2 : null;
+    h = `<h1>${ron ? "ロン" : "ツモ"}</h1>${sErr()}<h2>和了者${dbl ? "(1人目)" : ""}</h2><div class="chips">${s.players.filter((p) => !(w2 && w2.winner === p)).map((p) => chipBtn("w-winner", p, esc(p), w.winner === p, 'data-k="0"')).join("")}</div>`;
+    if (ron) h += `<h2>放銃者${dbl ? "(2人共通)" : ""}</h2><div class="chips">${s.players.filter((p) => p !== w.winner && !(w2 && w2.winner === p)).map((p) => chipBtn("w-dealin", p, esc(p), w.deal_in === p)).join("")}</div>
+      <label class="dblchk"><input type="checkbox" data-act="w-dbl" ${dbl ? "checked" : ""}> <span>ダブロン(2人が同じ人にロン)</span></label>`;
+    if (dbl) h += `<h2>和了者(2人目)</h2><div class="chips">${s.players.filter((p) => p !== w.winner && p !== w.deal_in).map((p) => chipBtn("w-winner", p, esc(p), w2.winner === p, 'data-k="1"')).join("")}</div>`;
+  }
+  if (dbl) ws.forEach((x, i) => { h += `<h2 class="who">${i + 1}人目${x.winner ? ": " + esc(x.winner) : ""}の和了</h2>` + (x.winner ? winFields(x, i) : '<p class="sub">和了者を選ぶと、役・ドラ・翻・符の入力欄が出ます</p>'); });
+  else h += winFields(w, 0);
   const ready = sheet.pv && !sheet.pvErr ? "" : "disabled";
   if (ed) h += `<h2>修正後のこの局の点数</h2>${previewView()}${sErr()}<div class="row sticky"><button data-act="wedit-back">やめる</button><button class="primary" data-act="wedit-check" ${ready}>修正内容を確認</button></div>`;
   else h += `<h2>点数</h2>${previewView()}<div class="row sticky"><button data-act="close">閉じる</button><button class="primary" data-act="w-submit" ${ready}>登録</button></div>`;
   return h;
 }
-// 修正画面の見出し: 変更できない項目(理由つき)と、和了者本人の立直の切り替え
+// 修正画面の見出し: 変更できない項目(理由つき)と、和了者(ダブロンは2人それぞれ)の立直の切り替え
 function editHead() {
-  const w = sheet.w, {base, seq, riichi, notes} = sheet.edit, h = state.hands[seq - 1];
-  const short = !base.riichi.includes(w.winner) && base.points[w.winner] < E.RIICHI_STICK;
+  const ws = activeWs(), w = ws[0], {base, seq, rs, notes} = sheet.edit, h = state.hands[seq - 1], dbl = ws.length > 1;
+  const who = ws.map((x) => esc(x.winner)).join("・");
+  const riichiCtl = ws.map((x, i) => {
+    const short = !base.riichi.includes(x.winner) && base.points[x.winner] < E.RIICHI_STICK;
+    return `<h2>和了者(${esc(x.winner)})の立直</h2><div class="chips">${chipBtn("w-riichi", "1", "立直あり", rs[i], `data-k="${i}" ${short ? "disabled" : ""}`)}${chipBtn("w-riichi", "0", "立直なし", !rs[i], `data-k="${i}"`)}</div>
+    ${short ? `<p class="sub">この局の時点で${esc(x.winner)}の持ち点が1,000点未満のため、立直は追加できません。</p>` : ""}`;
+  }).join("");
   return `<h1>和了内容の修正: ${handName(h)}</h1><p class="sub">まだ保存していません。「修正内容を確認」で修正前後を確かめてから確定します。</p>
-    <div class="list"><div><b>${w.win_type === "ron" ? "ロン" : "ツモ"}</b> / 和了者 ${esc(w.winner)}${w.win_type === "ron" ? " / 放銃者 " + esc(w.deal_in) : ""}<br>親 ${esc(h.dealer)}<br>
-      <span class="sub">和了者・放銃者・ロン/ツモ・和了/流局・局順序・親・本場・連荘は変更できません(局の進み方や点数の受け渡し先が変わるため)。誤っている場合は「取り消し」でその局まで戻して入力し直してください。</span></div></div>
-    <h2>和了者(${esc(w.winner)})の立直</h2><div class="chips">${chipBtn("w-riichi", "1", "立直あり", riichi, short ? "disabled" : "")}${chipBtn("w-riichi", "0", "立直なし", !riichi)}</div>
-    ${short ? `<p class="sub">この局の時点で持ち点が1,000点未満のため、立直は追加できません。</p>` : ""}
+    <div class="list"><div><b>${dbl ? "ダブロン" : w.win_type === "ron" ? "ロン" : "ツモ"}</b> / 和了者 ${who}${w.win_type === "ron" ? " / 放銃者 " + esc(w.deal_in) : ""}<br>親 ${esc(h.dealer)}<br>
+      <span class="sub">和了者・放銃者・ロン/ツモ${dbl ? "(ダブロンの2人とも)" : ""}・和了/流局・局順序・親・本場・連荘は変更できません(局の進み方や点数の受け渡し先が変わるため)。誤っている場合は「取り消し」でその局まで戻して入力し直してください。</span></div></div>
+    ${riichiCtl}
     ${notes.map((n) => `<div class="advice">${esc(n)}</div>`).join("")}`;
 }
 function previewView() {
   if (sheet.pvErr) return `<div class="pv sub">${esc(sheet.pvErr)}</div>`;
   const p = sheet.pv; if (!p) return '<div class="pv sub">和了者・形態・翻・符を選ぶと点数を表示します</div>';
-  const rows = Object.entries(p.moves).map(([n, v]) => `<div class="l"><span>${esc(n)}</span><b>${sg(v + (n === p.win.winner ? p.kyotaku_won : 0))}</b></div>`).join("");
+  const rows = Object.entries(p.moves).map(([n, v]) => `<div class="l"><span>${esc(n)}</span><b>${sg(v + (p.share[n] || 0))}</b></div>`).join("");
+  const warns = p.warnings.map((x) => `<div class="advice">${esc(x)}</div>`).join("");
+  if (p.wins.length > 1) {
+    const one = (x) => `<div><b>${esc(x.win.winner)}</b>: ${x.level ? `<b>${esc(x.level)}</b> ` : ""}${x.win.yakuman ? "" : x.win.han + "翻" + (x.win.fu ? x.win.fu + "符" : "")} <span class="sub">(放銃者から ${fmt(x.payments.ron)} 点・本場込み)</span></div>`;
+    return `<div class="pv"><b>ダブロン</b>${p.wins.map(one).join("")}
+      <div class="sub">立直棒・供託 ${fmt(p.kyotaku_won)} 点は和了者2人で折半(各${fmt(p.wins[0].kyotaku_share)}点)。本場は各和了者に加算。立直の1,000点は支払い済み</div>${rows}${warns}</div>`;
+  }
   return `<div class="pv">${p.level ? `<b>${esc(p.level)}</b> ` : ""}${p.win.yakuman ? "" : p.win.han + "翻" + (p.win.fu ? p.win.fu + "符" : "")}
-    <div class="sub">立直棒・供託 ${fmt(p.kyotaku_won)} 点は和了者へ(立直の1,000点は支払い済み)</div>${rows}${p.warnings.map((x) => `<div class="advice">${esc(x)}</div>`).join("")}</div>`;
+    <div class="sub">立直棒・供託 ${fmt(p.kyotaku_won)} 点は和了者へ(立直の1,000点は支払い済み)</div>${rows}${warns}</div>`;
 }
 function drawSheet() {
   const s = state, d = sheet.d;
@@ -305,7 +332,7 @@ function finishSheet() {
     <div class="row sticky" style="margin-top:10px"><button data-act="close">閉じる</button><button data-act="f-same">計算値と同じ</button><button class="primary" data-act="f-submit">終了する</button></div>`;
 }
 function fuSheet() {
-  const f = sheet.fc, w = sheet.w, open = w.win_form === "open";
+  const f = sheet.fc, w = cw(), open = w.win_form === "open";
   const sel = (id, opts, val) => `<select data-fc="${id}">${opts.map(([v, l]) => `<option value="${v}" ${String(val) === String(v) ? "selected" : ""}>${l}</option>`).join("")}</select>`;
   const melds = f.melds.map((m, i) => `<div class="list" style="margin-bottom:6px"><div><b>面子${i + 1}</b><div class="row">${sel(`m${i}.kind`, [["seq", "順子"], ["trip", "刻子"], ["kan", "槓子"]], m.kind)}
     ${sel(`m${i}.open`, m.kind === "seq" ? [["false", "門前"], ["true", "副露"]] : [["false", "暗(門前)"], ["true", "明(副露)"]], m.open)}${m.kind !== "seq" ? sel(`m${i}.yao`, [["false", "中張牌"], ["true", "么九牌"]], m.yao) : ""}</div>
@@ -332,10 +359,11 @@ const yakuText = (w) => w.yaku.length ? w.yaku.map(esc).join("・") : "なし";
 const doraText = (d) => `表${d.omote}・裏${d.ura}・赤${d.aka}`;
 const hanText = (w) => w.yakuman ? (w.yakuman > 1 ? `${w.yakuman}倍役満` : "役満") : `${w.han}翻` + (w.fu ? `${w.fu}符` : "");
 const payText = (p) => p.ron !== undefined ? `${fmt(p.ron)}` : p.each !== undefined ? `${fmt(p.each)}オール` : `親 ${fmt(p.dealer)}・子 ${fmt(p.child)}`;
-const amendText = (a) => a.op === "win_edit" ? `和了内容を修正${a.riichi ? `(和了者の立直を${a.riichi === "add" ? "追加" : "解除"})` : ""}` : `${esc(a.player)}の立直を${a.op === "riichi_add" ? "追加" : "解除"}`;
+const amendText = (a) => a.op === "win_edit" ? `和了内容を修正${[a].concat(a.extra || []).filter((x) => x.riichi).map((x) => `(${a.extra ? esc(x.player) + "の" : "和了者の"}立直を${x.riichi === "add" ? "追加" : "解除"})`).join("")}` : `${esc(a.player)}の立直を${a.op === "riichi_add" ? "追加" : "解除"}`;
 function resultText(h) {
   if (h.outcome === "draw") return h.draw_kind === "nine_terminals" ? "九種九牌(流局)" : `荒牌流局(テンパイ: ${Object.keys(h.tenpai).filter((p) => h.tenpai[p]).map(esc).join("・") || "なし"})`;
   const w = h.win;
+  if (h.extra && h.extra.length) return `ダブロン(${esc(w.deal_in)}から) ` + [w].concat(h.extra.map((x) => x.win)).map((x) => `${esc(x.winner)} ${hanText(x)}`).join(" / ");
   return `${esc(w.winner)} ${w.win_type === "ron" ? "ロン(" + esc(w.deal_in) + "から)" : "ツモ"} ${w.yakuman ? "役満" : w.han + "翻" + (w.fu ? w.fu + "符" : "")}`;
 }
 function histSheet() {
@@ -349,18 +377,19 @@ function histSheet() {
 function histDetailSheet() {
   const s = state, h = s.hands[sheet.seq - 1];
   if (!h) return `<h1>局の履歴</h1><div class="err">この局は見つかりません</div><div class="row sticky"><button data-act="hist-back">一覧へ</button></div>`;
-  const winner = h.win ? h.win.winner : null;
+  const winners = h.win ? [h.win].concat((h.extra || []).map((x) => x.win)).map((w) => w.winner) : [];
   const rows = s.players.map((p, i) => {
     const on = h.riichi.includes(p), op = on ? "riichi_remove" : "riichi_add";
     if (s.finished) return "";
-    if (p === winner) return `<div class="arow"><span>${esc(p)}: ${on ? "立直済み" : "立直なし"}</span><span class="sub">和了者本人の立直は、役・裏ドラ・翻数と連動するため「和了内容を修正」で変更します</span></div>`;
+    if (winners.includes(p)) return `<div class="arow"><span>${esc(p)}: ${on ? "立直済み" : "立直なし"}</span><span class="sub">和了者本人の立直は、役・裏ドラ・翻数と連動するため「和了内容を修正」で変更します</span></div>`;
     return `<div class="arow"><span>${esc(p)}: ${on ? "立直済み" : "立直なし"}</span><button data-act="amend-ask" data-v="${op}:${i}">${on ? "立直を解除する" : "立直を追加する"}</button></div>`;
   }).join("");
   const history = s.amendments.filter((a) => a.seq === h.seq);
   return `<h1>${handName(h)}の詳細</h1>${sErr()}
     <div class="list"><div><b>結果</b> ${resultText(h)}</div>
       <div><b>親</b> ${esc(h.dealer)} / <b>立直</b> ${h.riichi.length ? h.riichi.map(esc).join("→") : "なし"}${h.amended ? ' <span class="tag">修正あり</span>' : ""}</div>
-      ${h.win ? `<div><b>和了形態</b> ${esc(E.WIN_FORMS[h.win.win_form])}<br><b>役</b> ${yakuText(h.win)}<br><b>ドラ</b> ${doraText(h.win.dora)}<br><b>翻・符</b> ${hanText(h.win)} / <b>支払い</b> ${payText(h.payments)}</div>` : ""}
+      ${h.win ? (h.extra && h.extra.length ? [{win: h.win, payments: h.payments}].concat(h.extra).map((x, i) => `<div><b>${i + 1}人目の和了: ${esc(x.win.winner)}</b>(ダブロン)<br><b>和了形態</b> ${esc(E.WIN_FORMS[x.win.win_form])}<br><b>役</b> ${yakuText(x.win)}<br><b>ドラ</b> ${doraText(x.win.dora)}<br><b>翻・符</b> ${hanText(x.win)} / <b>支払い</b> ${payText(x.payments)}(本場込み)</div>`).join("")
+        : `<div><b>和了形態</b> ${esc(E.WIN_FORMS[h.win.win_form])}<br><b>役</b> ${yakuText(h.win)}<br><b>ドラ</b> ${doraText(h.win.dora)}<br><b>翻・符</b> ${hanText(h.win)} / <b>支払い</b> ${payText(h.payments)}</div>`) : ""}
       <div><b>点数移動</b><br>${s.players.map((p) => esc(p) + " " + sg(h.delta[p])).join(" / ")}</div>
       <div><b>局の開始時</b> ${s.players.map((p) => esc(p) + " " + fmt(h.start_points[p])).join(" / ")}<br><b>局の終了時</b> ${s.players.map((p) => esc(p) + " " + fmt(h.end_points[p])).join(" / ")}</div>
       <div><b>供託</b> 開始時 ${fmt(h.kyotaku_before)} → 終了時 ${fmt(h.kyotaku_after)}</div></div>
@@ -371,23 +400,27 @@ function histDetailSheet() {
 }
 const fdText = (d) => d && Array.isArray(d.items) ? d.items.map((i) => esc(i[0]) + esc(i[1])).join("・") : "なし";
 const riichiText = (a) => a.length ? a.map(esc).join("→") : "なし";
-// 和了内容の修正前後(対象局)。変わる項目に「変更」を付ける
+// 和了内容の修正前後(対象局)。変わる項目に「変更」を付ける(ダブロンは和了者ごと)
 function winDiff(t) {
-  const a = t.win_before, b = t.win_after, p = a.win.winner;
-  const rows = [
-    ["和了形態", E.WIN_FORMS[a.win.win_form], E.WIN_FORMS[b.win.win_form]],
-    ["立直者", riichiText(t.riichi_before), riichiText(t.riichi_after)],
-    ["役", yakuText(a.win), yakuText(b.win), a.win.yaku.slice().sort().join() === b.win.yaku.slice().sort().join()],
-    ["ドラ", doraText(a.win.dora), doraText(b.win.dora)],
-    ["翻・符", hanText(a.win), hanText(b.win)],
-    ["支払い(本場込み)", payText(a.payments), payText(b.payments)],
-    ["供託・立直棒の受取", fmt(a.kyotaku_won), fmt(b.kyotaku_won)],
-    ...(JSON.stringify(a.win.fu_detail) === JSON.stringify(b.win.fu_detail) ? [] : [["符計算の内訳", fdText(a.win.fu_detail), fdText(b.win.fu_detail), false]]),
-  ].map(([k, x, y, same]) => { const eq = same ?? x === y; return `<div><b>${k}</b>${eq ? "" : ' <span class="tag">変更</span>'}<br>${eq ? x : `<span class="sub">前:</span> ${x}<br><span class="sub">後:</span> <b>${y}</b>`}</div>`; }).join("");
-  const added = b.win.yaku.filter((n) => !a.win.yaku.includes(n)), removed = a.win.yaku.filter((n) => !b.win.yaku.includes(n));
-  return `<div class="list"><div><b>${esc(t.label)}</b>: ${esc(p)}の${a.win.win_type === "ron" ? "ロン(" + esc(a.win.deal_in) + "から)" : "ツモ"}<br>
-    <span class="sub">和了者・放銃者・ロン/ツモは変わりません</span></div>${rows}
-    ${added.length || removed.length ? `<div class="sub">${added.length ? "追加した役: " + added.map(esc).join("・") : ""}${added.length && removed.length ? "<br>" : ""}${removed.length ? "削除した役: " + removed.map(esc).join("・") : ""}</div>` : ""}</div>
+  const a = t.win_before, b = t.win_after, ax = a.extra || [], bx = b.extra || [], dbl = ax.length > 0;
+  const fmtRow = ([k, x, y, same]) => { const eq = same ?? x === y; return `<div><b>${k}</b>${eq ? "" : ' <span class="tag">変更</span>'}<br>${eq ? x : `<span class="sub">前:</span> ${x}<br><span class="sub">後:</span> <b>${y}</b>`}</div>`; };
+  const per = (ta, tb) => [
+    ["和了形態", E.WIN_FORMS[ta.win.win_form], E.WIN_FORMS[tb.win.win_form]],
+    ["役", yakuText(ta.win), yakuText(tb.win), ta.win.yaku.slice().sort().join() === tb.win.yaku.slice().sort().join()],
+    ["ドラ", doraText(ta.win.dora), doraText(tb.win.dora)],
+    ["翻・符", hanText(ta.win), hanText(tb.win)],
+    ["支払い(本場込み)", payText(ta.payments), payText(tb.payments)],
+    ...(JSON.stringify(ta.win.fu_detail) === JSON.stringify(tb.win.fu_detail) ? [] : [["符計算の内訳", fdText(ta.win.fu_detail), fdText(tb.win.fu_detail), false]]),
+  ];
+  const added = (ta, tb) => tb.win.yaku.filter((n) => !ta.win.yaku.includes(n)), removed = (ta, tb) => ta.win.yaku.filter((n) => !tb.win.yaku.includes(n));
+  const yakuChange = (ta, tb) => { const ad = added(ta, tb), rm = removed(ta, tb);
+    return ad.length || rm.length ? `<div class="sub">${ad.length ? "追加した役: " + ad.map(esc).join("・") : ""}${ad.length && rm.length ? "<br>" : ""}${rm.length ? "削除した役: " + rm.map(esc).join("・") : ""}</div>` : ""; };
+  const pairs = [[a, b]].concat(ax.map((x, i) => [x, bx[i]]));
+  const body = pairs.map(([ta, tb]) => `${dbl ? `<div class="who"><b>${esc(ta.win.winner)}の和了</b></div>` : ""}${per(ta, tb).map(fmtRow).join("")}${yakuChange(ta, tb)}`).join("");
+  const shared = [["立直者", riichiText(t.riichi_before), riichiText(t.riichi_after)], ["供託・立直棒の受取", fmt(a.kyotaku_won), fmt(b.kyotaku_won)]].map(fmtRow).join("");
+  const what = dbl ? `ダブロン(${esc(a.win.deal_in)}から) ${[a].concat(ax).map((x) => esc(x.win.winner)).join("・")}` : `${esc(a.win.winner)}の${a.win.win_type === "ron" ? "ロン(" + esc(a.win.deal_in) + "から)" : "ツモ"}`;
+  return `<div class="list"><div><b>${esc(t.label)}</b>: ${what}<br>
+    <span class="sub">和了者・放銃者・ロン/ツモは変わりません</span></div>${body}${shared}</div>
     ${b.warnings.map((x) => `<div class="advice">${esc(x)}</div>`).join("")}`;
 }
 function amendSheet() {
@@ -425,34 +458,48 @@ function backupSheet() {
 
 // ---------------------------------------------------------------- 操作
 function refreshPreview() {
-  const w = sheet.w; syncAuto(); sheet.pv = null; sheet.pvErr = "";
-  // 修正: 門前⇔副露が変わったら、手動の符は持ち越さない(符が変わりうるため選び直してもらう)
-  if (sheet.edit && w.fu_manual && w.win_form && (w.win_form === "open") !== sheet.edit.fuOpen) {
-    Object.assign(w, {fu: null, fu_detail: null, fu_manual: false});
-    sheet.edit.notes = sheet.edit.notes.filter((n) => n !== FU_NOTE).concat([FU_NOTE]);
-    syncAuto();
-  }
-  const ready = w.winner && (w.win_type === "tsumo" || w.deal_in) && w.win_form && (w.yakuman || (w.han && (w.han >= 5 || w.fu)));
+  sheet.pv = null; sheet.pvErr = "";
+  const ws = activeWs(); if (ws.length > 1) ws[1].deal_in = ws[0].deal_in;      // 放銃者は2人共通
+  ws.forEach((w) => {
+    syncAuto(w);
+    // 修正: 門前⇔副露が変わったら、手動の符は持ち越さない(符が変わりうるため選び直してもらう)
+    if (sheet.edit && w.fu_manual && w.win_form && (w.win_form === "open") !== w.fuOpen) {
+      Object.assign(w, {fu: null, fu_detail: null, fu_manual: false});
+      sheet.edit.notes = sheet.edit.notes.filter((n) => n !== fuNote(w)).concat([fuNote(w)]);
+      syncAuto(w);
+    }
+  });
+  const ready = ws.every((w) => w.winner && (w.win_type === "tsumo" || w.deal_in) && w.win_form && (w.yakuman || (w.han && (w.han >= 5 || w.fu))));
   if (!ready) return;
   try { sheet.pv = E.previewWin(wState(), wEvent()); } catch (e) { if (!(e instanceof E.GameError)) throw e; sheet.pvErr = e.message; }
 }
-const wEvent = () => { const w = sheet.w, noFu = w.yakuman || (w.han && w.han >= 5);      // 満貫以上は符を持たない(古い入力値・内訳も残さない)
-  return {type: "win", win_type: w.win_type, winner: w.winner, deal_in: w.win_type === "ron" ? w.deal_in : null, win_form: w.win_form, yaku: w.yaku,
-    han: w.yakuman ? null : w.han, fu: noFu ? null : w.fu, yakuman: w.yakuman, dora: w.dora, fu_detail: noFu || w.fu === null ? null : w.fu_detail}; };
-// 過去局の和了内容の差し替え(和了者・放銃者・ロン/ツモは含めない)。入力画面の値の写しを持つ
-const editEvent = () => { const {type, win_type, winner, deal_in, ...win} = wEvent(); return {type: "amend", seq: sheet.edit.seq, op: "win_edit", win: JSON.parse(JSON.stringify(win))}; };
-// 現在の記録を入力値にして修正画面を開く。翻・符が自動計算と同じなら自動のまま(ドラの追加などに追従)、違えば手動として保つ
+// 和了者1人分の内容(和了者・放銃者・ロン/ツモは含めない)。満貫以上は符を持たない(古い入力値・内訳も残さない)
+const winBody = (w) => { const noFu = w.yakuman || (w.han && w.han >= 5);
+  return {win_form: w.win_form, yaku: w.yaku, han: w.yakuman ? null : w.han, fu: noFu ? null : w.fu, yakuman: w.yakuman, dora: w.dora, fu_detail: noFu || w.fu === null ? null : w.fu_detail}; };
+// ダブロンのチェックが入っているときだけ、2人目を extra_wins として送る(チェックを外した2人目の入力は送らない)
+const wEvent = () => { const w = sheet.w, ev = Object.assign({type: "win", win_type: w.win_type, winner: w.winner, deal_in: w.win_type === "ron" ? w.deal_in : null}, winBody(w));
+  if (sheet.dbl && sheet.w2) ev.extra_wins = [Object.assign({winner: sheet.w2.winner}, winBody(sheet.w2))];
+  return ev; };
+// 過去局の和了内容の差し替え(和了者・放銃者・ロン/ツモは含めない。ダブロンの局は2人目の内容も extra で送る)。入力画面の値の写しを持つ
+const editEvent = () => { const ws = activeWs(), ev = {type: "amend", seq: sheet.edit.seq, op: "win_edit", win: winBody(ws[0])};
+  if (ws.length > 1) ev.extra = [winBody(ws[1])];
+  return JSON.parse(JSON.stringify(ev)); };
+// 現在の記録を入力値にして修正画面を開く。翻・符が自動計算と同じなら自動のまま(ドラの追加などに追従)、違えば手動として保つ(ダブロンは2人とも)
 function openWinEdit(seq) {
-  const c = E.winEditContext(doc.events, seq), o = JSON.parse(JSON.stringify(c.win));
-  const w = Object.assign(o, {yaku: o.yaku.filter((n) => n !== "立直"), han_manual: false, fu_manual: false});
-  const ah = E.autoHan(c.state, w), af = E.autoFu(w);
-  w.han_manual = !((ah.status === "ok" && !w.yakuman && ah.han === w.han) || (ah.status === "yakuman" && w.yakuman === 1));
-  w.fu_manual = w.fu !== null && !(af && af.fu === w.fu && w.fu_detail?.input?.auto === af.auto);     // 内訳ごと保つ(開いただけでは変えない)
-  sheet = {kind: "win", w, edit: {seq, base: c.state, riichi: c.state.riichi.includes(w.winner), fuOpen: w.win_form === "open", notes: []}};
+  const c = E.winEditContext(doc.events, seq), wins = [c.win].concat(c.extra || []);
+  const ws = wins.map((x) => {
+    const o = JSON.parse(JSON.stringify(x)), w = Object.assign(o, {yaku: o.yaku.filter((n) => n !== "立直"), han_manual: false, fu_manual: false});
+    const ah = E.autoHan(c.state, w), af = E.autoFu(w);
+    w.han_manual = !((ah.status === "ok" && !w.yakuman && ah.han === w.han) || (ah.status === "yakuman" && w.yakuman === 1));
+    w.fu_manual = w.fu !== null && !(af && af.fu === w.fu && w.fu_detail?.input?.auto === af.auto);     // 内訳ごと保つ(開いただけでは変えない)
+    w.fuOpen = w.win_form === "open";
+    return w;
+  });
+  sheet = {kind: "win", w: ws[0], w2: ws[1] || null, dbl: ws.length > 1, k: 0, edit: {seq, base: c.state, rs: ws.map((w) => c.state.riichi.includes(w.winner)), notes: []}};
   refreshPreview();
 }
-const FU_NOTE = "門前/副露が変わったため、符を選び直してください";
-const markFu = () => { if (sheet.edit) { sheet.edit.fuOpen = sheet.w.win_form === "open"; sheet.edit.notes = sheet.edit.notes.filter((n) => n !== FU_NOTE); } };     // 手動の符を選んだときの門前/副露
+const fuNote = (w) => `${w.winner}: 門前/副露が変わったため、符を選び直してください`;
+const markFu = (w) => { if (sheet.edit) { w.fuOpen = w.win_form === "open"; sheet.edit.notes = sheet.edit.notes.filter((n) => n !== fuNote(w)); } };     // 手動の符を選んだときの門前/副露
 const blankFc = () => ({chiitoi: false, wait: "ryanmen", pair: "none", melds: [0, 1, 2, 3].map(() => ({kind: "seq", open: false, yao: false, completed: false}))});
 const todayStr = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
 
@@ -526,10 +573,10 @@ const H = {
   "amend-cancel": () => { sheet = sheet.back || {kind: "histd", seq: sheet.seq}; },
   "wedit-open": () => { try { openWinEdit(sheet.seq); } catch (e) { if (!(e instanceof E.GameError)) throw e; sheet.err = e.message; } },
   "wedit-back": () => { sheet = {kind: "histd", seq: sheet.edit.seq}; },
-  "w-riichi": (v) => {             // 和了者本人の立直。立直の役・裏ドラ・翻数がずれないよう、翻数は自動計算に戻す
-    const on = v === "1"; if (on === sheet.edit.riichi) return;
-    sheet.edit.riichi = on; sheet.w.han_manual = false;
-    sheet.edit.notes = [on ? "立直を追加します。立直の役を自動で加え、翻数を自動計算に戻しました" : "立直を解除します。立直・一発などの役と裏ドラを外し、翻数を自動計算に戻しました。和了形態を選んでください"];
+  "w-riichi": (v) => {             // 和了者本人の立直(ダブロンは押した側の和了者)。立直の役・裏ドラ・翻数がずれないよう、翻数は自動計算に戻す
+    const on = v === "1", i = sheet.k === 1 ? 1 : 0, w = activeWs()[i]; if (on === sheet.edit.rs[i]) return;
+    sheet.edit.rs[i] = on; w.han_manual = false;
+    sheet.edit.notes = [`${activeWs().length > 1 ? w.winner + ": " : ""}${on ? "立直を追加します。立直の役を自動で加え、翻数を自動計算に戻しました" : "立直を解除します。立直・一発などの役と裏ドラを外し、翻数を自動計算に戻しました。和了形態を選んでください"}`];
     refreshPreview();
   },
   "wedit-check": () => {           // 修正の確認画面へ(保存しない)。戻ると入力中の内容のまま
@@ -544,26 +591,40 @@ const H = {
     if (commit(ev)) { sheet = {kind: "histd", seq}; toast(`${seq}局目の${ev.op === "win_edit" ? "和了内容" : "立直"}を修正しました(間違えたら「取り消し」で戻せます)`); }
     else { sheet = keep; if (!sheet.err) sheet.err = "保存に失敗したため修正していません。元の記録のままです"; }
   },
-  "sheet-win": (v) => { sheet = {kind: "win", w: {win_type: v, winner: null, deal_in: null, win_form: null, yaku: [], han: null, fu: null, yakuman: 0, dora: {omote: 0, ura: 0, aka: 0}, fu_detail: null, han_manual: false, fu_manual: false}}; refreshPreview(); },
-  "w-winner": (v) => { sheet.w.winner = v; if (sheet.w.deal_in === v) sheet.w.deal_in = null; refreshPreview(); },
-  "w-dealin": (v) => { sheet.w.deal_in = v; refreshPreview(); },
-  "w-form": (v) => { sheet.w.win_form = v; refreshPreview(); },
-  "w-yaku": (v) => { const a = sheet.w.yaku, i = a.indexOf(v); if (i >= 0) a.splice(i, 1); else a.push(v); refreshPreview(); },
-  "w-more": () => { sheet.moreYaku = !sheet.moreYaku; },
-  "w-dora": (v) => { const [k, d] = v.split(":"); sheet.w.dora[k] = Math.max(0, Math.min(k === "aka" ? 3 : 20, sheet.w.dora[k] + Number(d))); refreshPreview(); },
-  "w-han": (v) => { Object.assign(sheet.w, {han: Number(v), yakuman: 0, han_manual: true}); refreshPreview(); },
-  "w-han-auto": () => { sheet.w.han_manual = false; refreshPreview(); },
-  "w-yakuman": () => { Object.assign(sheet.w, {yakuman: 1, han: null, han_manual: true}); refreshPreview(); },
-  "w-fu": (v) => { Object.assign(sheet.w, {fu: Number(v), fu_detail: null, fu_manual: true}); markFu(); refreshPreview(); },
-  "w-fu-auto": () => { sheet.w.fu_manual = false; refreshPreview(); },
-  "fu-more": () => { sheet.fuMore = !sheet.fuMore; },
+  "sheet-win": (v) => { sheet = {kind: "win", w: blankW(v), w2: null, dbl: false, k: 0}; refreshPreview(); },
+  "w-dbl": () => {                 // ダブロンのチェック。外しても2人目の入力は保持する(もう一度入れると戻る)が、登録には含めない
+    if (sheet.edit) return;        // 過去局の修正では、ダブロンかどうかは変えられない
+    sheet.dbl = !sheet.dbl;
+    if (sheet.dbl && !sheet.w2) sheet.w2 = blankW("ron");
+    if (sheet.w2) { sheet.w2.deal_in = sheet.w.deal_in; if (sheet.w2.winner && (sheet.w2.winner === sheet.w.winner || sheet.w2.winner === sheet.w.deal_in)) sheet.w2.winner = null; }
+    refreshPreview();
+  },
+  "w-winner": (v) => {
+    if (sheet.k === 1) { const w = sheet.w2; if (v === sheet.w.winner || v === sheet.w.deal_in) return; w.winner = v; }
+    else {
+      const w = sheet.w; w.winner = v; if (w.deal_in === v) w.deal_in = null;
+      if (sheet.w2 && sheet.w2.winner === v) sheet.w2.winner = null;
+    }
+    refreshPreview();
+  },
+  "w-dealin": (v) => { sheet.w.deal_in = v; if (sheet.w2 && sheet.w2.winner === v) sheet.w2.winner = null; refreshPreview(); },
+  "w-form": (v) => { cw().win_form = v; refreshPreview(); },
+  "w-yaku": (v) => { const a = cw().yaku, i = a.indexOf(v); if (i >= 0) a.splice(i, 1); else a.push(v); refreshPreview(); },
+  "w-more": () => { const w = cw(); w.moreYaku = !w.moreYaku; },
+  "w-dora": (v) => { const w = cw(), [k, d] = v.split(":"); w.dora[k] = Math.max(0, Math.min(k === "aka" ? 3 : 20, w.dora[k] + Number(d))); refreshPreview(); },
+  "w-han": (v) => { Object.assign(cw(), {han: Number(v), yakuman: 0, han_manual: true}); refreshPreview(); },
+  "w-han-auto": () => { cw().han_manual = false; refreshPreview(); },
+  "w-yakuman": () => { Object.assign(cw(), {yakuman: 1, han: null, han_manual: true}); refreshPreview(); },
+  "w-fu": (v) => { const w = cw(); Object.assign(w, {fu: Number(v), fu_detail: null, fu_manual: true}); markFu(w); refreshPreview(); },
+  "w-fu-auto": () => { cw().fu_manual = false; refreshPreview(); },
+  "fu-more": () => { const w = cw(); w.fuMore = !w.fuMore; },
   "w-submit": () => { commit(wEvent()); },
   "fu-open": () => { sheet = Object.assign({}, sheet, {kind: "fu", fc: blankFc(), fcRes: null, err: ""}); },
   "fu-back": () => { sheet.kind = "win"; sheet.err = ""; },
-  "fu-calc": () => { const f = sheet.fc, w = sheet.w;
+  "fu-calc": () => { const f = sheet.fc, w = cw();
     try { sheet.fcRes = E.calcFu({win: w.win_type, closed: w.win_form !== "open", chiitoi: f.chiitoi, wait: f.wait, pair: f.pair, melds: f.melds.map((m) => ({kind: m.kind, open: m.open, yao: m.kind === "seq" ? false : m.yao, completed: m.completed}))}); sheet.err = ""; }
     catch (e) { if (!(e instanceof E.GameError)) throw e; sheet.fcRes = null; sheet.err = e.message; } },
-  "fu-use": () => { const r = sheet.fcRes; Object.assign(sheet.w, {fu: r.fu, fu_detail: {items: r.items, raw: r.raw, input: sheet.fc}, fu_manual: true}); sheet.kind = "win"; markFu(); refreshPreview(); },
+  "fu-use": () => { const r = sheet.fcRes, w = cw(); Object.assign(w, {fu: r.fu, fu_detail: {items: r.items, raw: r.raw, input: sheet.fc}, fu_manual: true}); sheet.kind = "win"; markFu(w); refreshPreview(); },
   "sheet-draw": () => { sheet = {kind: "draw", d: {}}; },
   "d-t": (v) => { const [p, t] = v.split(/:(?=[01]$)/); sheet.d[p] = t === "1"; },
   "d-all": (v) => { state.players.forEach((p) => { sheet.d[p] = v === "1"; }); },
@@ -608,7 +669,7 @@ document.addEventListener("click", (e) => {
   const el = e.target.closest("[data-act]"); if (!el || el.disabled) return;
   e.preventDefault();
   const fn = H[el.dataset.act]; if (!fn) return;
-  if (sheet) sheet.err = "";
+  if (sheet) { sheet.err = ""; if (el.dataset.k !== undefined) sheet.k = Number(el.dataset.k); }      // 和了入力の対象(1人目/2人目)
   const r = fn(el.dataset.v);
   if (r && r.then) r.then(render); else render();
 });

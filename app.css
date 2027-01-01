@@ -73,3 +73,7 @@ input[type=date]{font:inherit;min-height:48px;width:100%;border-radius:12px;bord
 .ver-home{margin:8px 0 0;text-align:right;font-size:11px;color:var(--sub)}
 #ver{position:absolute;top:4px;right:6px;font-size:10px;line-height:1;color:var(--sub);opacity:.7;pointer-events:none}
 main.withver{padding-top:20px}
+/* ダブロン(ロンのシートだけ。チェックを入れると2人目の入力欄が開く) */
+.dblchk{display:flex;align-items:center;gap:12px;min-height:56px;margin:14px 0 4px;padding:8px 12px;background:var(--card);border:2px solid var(--line);border-radius:14px;font-size:16px;font-weight:600}
+.dblchk input{width:28px;height:28px;flex:0 0 auto;accent-color:var(--main)}
+h2.who{margin-top:22px;padding:6px 10px;border-left:6px solid var(--main);background:var(--card);border-radius:8px;color:var(--ink)}
